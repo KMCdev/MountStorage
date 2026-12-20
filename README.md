@@ -189,10 +189,10 @@ Each account maps to one rclone remote and one drive letter. For every account, 
 - Its action launches the mount helper before any window or tray code loads:
 
 ```text
-MountStorage.exe --mount-helper "<rclone>" mount <remote>: <letter>: --vfs-cache-mode off --network-mode --links --volname "<volume>" --no-console
+MountStorage.exe --mount-helper "<rclone>" mount <remote>: <letter>: --vfs-cache-mode off --links --volname "<volume>" --no-console
 ```
 
-- The task XML carries the marker **`[mountstorage-helper-v3]`** in its description. Tasks without the current helper format (including old `gdrive_manager` v2 helper tasks) are recreated automatically on `--sync` or app startup.
+- The task XML carries the marker **`[mountstorage-helper-v4]`** in its description. Tasks without the current helper format (including old `gdrive_manager` v2 helper tasks) are recreated automatically on `--sync` or app startup.
 - The helper starts rclone with no console window, waits for it and exits with rclone's exit code. Because the helper **stays running while the drive is mounted**, it locks `MountStorage.exe` on disk — stop the mounts before replacing the executable.
 - **Turn on / `--on`** enables the task and starts the mount now; **Turn off / `--off`** stops the mount and disables the task.
 

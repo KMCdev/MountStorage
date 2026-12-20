@@ -25,11 +25,15 @@ const CONFIG_FILE: &str = "mountstorage.json";
 const LEGACY_CONFIG_FILE: &str = "gdrive_manager.json";
 const LOG_FILE: &str = "manager.log";
 const PS_LIST_MOUNTS: &str = "Get-CimInstance Win32_Process -Filter \"Name='rclone.exe'\" | ForEach-Object { $_.ProcessId.ToString() + '|' + $_.CommandLine }";
-const HELPER_MARKER: &str = "[mountstorage-helper-v3]";
+const HELPER_MARKER: &str = "[mountstorage-helper-v4]";
 const LEGACY_HELPER_MARKER: &str = "[gdrive_manager-helper-v2]";
 const CONFIG_VERSION: u32 = 2;
 const SW_SHOW: i32 = 5;
 const SW_RESTORE: i32 = 9;
+const SHCNE_DRIVEREMOVED: i32 = 0x0000_0080;
+const SHCNE_DRIVEADD: i32 = 0x0000_0100;
+const SHCNF_PATHW: u32 = 0x0005;
+const SHCNF_FLUSH: u32 = 0x1000;
 
 #[link(name = "shell32")]
 extern "system" {
@@ -41,6 +45,7 @@ extern "system" {
         lpDirectory: *const u16,
         nShowCmd: i32,
     ) -> *mut c_void;
+    fn SHChangeNotify(wEventId: i32, uFlags: u32, dwItem1: *const c_void, dwItem2: *const c_void);
 }
 
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -113,6 +118,96 @@ fn rclone_pids() -> Vec<u32> {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn drive_letter_index(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim().trim_end_matches(|c| c == ':' || c == '\\' || c == '/');
+    let mut chars = trimmed.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() || !ch.is_ascii_alphabetic() {
+        return None;
+    }
+    Some(ch.to_ascii_uppercase() as u32 - 'A' as u32)
+}
+
+fn drive_root_wide(raw: &str) -> Option<Vec<u16>> {
+    let idx = drive_letter_index(raw)?;
+    let letter = (b'A' + idx as u8) as char;
+    Some(wide(&format!("{}:\\", letter)))
+}
+
+fn drive_letter_present(raw: &str) -> Option<bool> {
+    let idx = drive_letter_index(raw)?;
+    Some(logical_drives_mask() & (1u32 << idx) != 0)
+}
+
+fn wait_for_drive_present(raw: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match drive_letter_present(raw) {
+            Some(true) => return true,
+            None => return false,
+            Some(false) => {}
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_for_drive_absent(raw: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match drive_letter_present(raw) {
+            Some(true) => {}
+            Some(false) | None => return true,
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn notify_drive_event(event: i32, raw: &str) {
+    let Some(root) = drive_root_wide(raw) else {
+        return;
+    };
+    unsafe {
+        SHChangeNotify(
+            event,
+            SHCNF_PATHW | SHCNF_FLUSH,
+            root.as_ptr() as *const c_void,
+            std::ptr::null(),
+        );
+    }
+}
+
+fn notify_drive_added(raw: &str) {
+    notify_drive_event(SHCNE_DRIVEADD, raw);
+}
+
+fn notify_drive_removed(raw: &str) {
+    notify_drive_event(SHCNE_DRIVEREMOVED, raw);
+}
+
+fn notify_drive_removed_if_absent(raw: &str) {
+    if drive_letter_present(raw) == Some(false) {
+        notify_drive_removed(raw);
+    }
+}
+
+fn notify_drive_removed_after_stop(raw: &str) {
+    if wait_for_drive_absent(raw, Duration::from_secs(2)) {
+        notify_drive_removed_if_absent(raw);
+    }
+}
+
+fn notify_drive_added_when_present(raw: &str) {
+    if wait_for_drive_present(raw, Duration::from_secs(2)) {
+        notify_drive_added(raw);
+    }
 }
 
 fn shell_open(target: &str) -> bool {
@@ -740,7 +835,7 @@ fn task_xml(acc: &Account, rclone: &str, exe: &str) -> String {
     }
     volume = volume.replace('"', "'");
     let args = format!(
-        "--mount-helper \"{}\" mount {}: {}: --vfs-cache-mode off --network-mode --links --volname \"{}\" --no-console",
+        "--mount-helper \"{}\" mount {}: {}: --vfs-cache-mode off --links --volname \"{}\" --no-console",
         rclone, acc.remote, acc.drive_letter, volume
     );
     let cmd_x = xml_escape(exe);
@@ -853,6 +948,22 @@ fn ensure_task(acc: &Account, rclone: &str) -> Result<(), String> {
             &[format!("'{}': recreating with mount helper", task)],
         );
         let _ = run_hidden("schtasks", &["/End", "/TN", &task]);
+        let orphan_pids = pids_for_remote(&list_rclone_mounts(), &acc.remote);
+        for pid in &orphan_pids {
+            let _ = run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = rclone_pids();
+            if !orphan_pids.iter().any(|pid| alive.contains(pid)) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        notify_drive_removed_after_stop(&acc.drive_letter);
     }
     let xml = task_xml(acc, rclone, &exe);
     let path = std::env::temp_dir().join(format!("mountstorage_task_{}.xml", std::process::id()));
@@ -948,6 +1059,7 @@ fn start_mount(
             return Err("cancelled".to_string());
         }
         if let Some(pid) = pid_for_remote(&list_rclone_mounts(), &acc.remote) {
+            notify_drive_added_when_present(&acc.drive_letter);
             return Ok(format!("Running (PID {})", pid));
         }
 
@@ -980,6 +1092,7 @@ fn start_mount(
             }
         }
         if !started {
+            notify_drive_removed_after_stop(&acc.drive_letter);
             return Err(format!(
                 "Could not start scheduled task '{}'. Check that drive {}: is free, the remote '{}' is configured in rclone, and WinFsp is installed.",
                 task, acc.drive_letter, acc.remote
@@ -1007,8 +1120,10 @@ fn start_mount(
         }
         let mounts = list_rclone_mounts();
         if let Some(pid) = pid_for_remote(&mounts, &acc.remote) {
+            notify_drive_added_when_present(&acc.drive_letter);
             return Ok(format!("Running (PID {})", pid));
         }
+        notify_drive_removed_after_stop(&acc.drive_letter);
         Err(format!(
             "The task '{}' started, but no rclone mount for '{}' appeared within 8 seconds. Check that drive {}: is free, the remote '{}' is configured in rclone, and WinFsp is installed.",
             task, acc.remote, acc.drive_letter, acc.remote
@@ -1031,30 +1146,34 @@ fn stop_mount(cfg: &Config, remote: &str) -> Result<String, String> {
     for pid in &pids {
         let _ = run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]);
     }
-    if pids.is_empty() {
-        return Ok("Stopped".to_string());
-    }
-    // Fast wait for the killed PIDs to disappear via Toolhelp32 (150 ms poll, 5 s cap).
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let alive = rclone_pids();
-        if !pids.iter().any(|pid| alive.contains(pid)) {
-            break;
+    let result = if pids.is_empty() {
+        Ok("Stopped".to_string())
+    } else {
+        // Fast wait for the killed PIDs to disappear via Toolhelp32 (150 ms poll, 5 s cap).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = rclone_pids();
+            if !pids.iter().any(|pid| alive.contains(pid)) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
         }
-        if Instant::now() >= deadline {
-            break;
+        // One final CIM check for any rclone process still mounting this remote.
+        let still = pids_for_remote(&list_rclone_mounts(), &acc.remote);
+        if still.is_empty() {
+            Ok("Stopped".to_string())
+        } else {
+            Err(format!(
+                "rclone mount for '{}' is still running (PID {:?}) after the stop attempt.",
+                acc.remote, still
+            ))
         }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    // One final CIM check for any rclone process still mounting this remote.
-    let still = pids_for_remote(&list_rclone_mounts(), &acc.remote);
-    if still.is_empty() {
-        return Ok("Stopped".to_string());
-    }
-    Err(format!(
-        "rclone mount for '{}' is still running (PID {:?}) after the stop attempt.",
-        acc.remote, still
-    ))
+    };
+    notify_drive_removed_after_stop(&acc.drive_letter);
+    result
 }
 
 // Tray Close / no-tray window close cleanup: stop only this config's managed mounts,
@@ -1211,6 +1330,28 @@ fn shutdown_managed_mounts() -> Vec<String> {
     }
     if targets.is_empty() && targets2.is_empty() && targets3.is_empty() {
         lines.push("no managed rclone mounts running".to_string());
+    }
+
+    // Wait briefly for managed mount letters to disappear, then tell Explorer that
+    // absent drives were removed so stale drive tiles are dropped before exit.
+    let letter_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let any_present = cfg
+            .accounts
+            .iter()
+            .any(|acc| drive_letter_present(&acc.drive_letter) == Some(true));
+        if !any_present || Instant::now() >= letter_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut seen_letters: BTreeSet<u32> = BTreeSet::new();
+    for acc in &cfg.accounts {
+        if let Some(idx) = drive_letter_index(&acc.drive_letter) {
+            if seen_letters.insert(idx) {
+                notify_drive_removed_if_absent(&acc.drive_letter);
+            }
+        }
     }
 
     for acc in &cfg.accounts {
@@ -1730,6 +1871,7 @@ enum JobOutcome {
     Remove {
         idx: usize,
         acc: Account,
+        stop_err: Option<String>,
         mounts: Vec<(u32, String)>,
     },
     Sync {
@@ -1858,11 +2000,21 @@ fn worker_loop(
                     accounts: vec![acc.clone()],
                     rclone_path: None,
                 };
-                let _ = stop_mount(&wcfg, &acc.remote);
-                let task = acc.task_name();
-                let _ = run_hidden("schtasks", &["/Delete", "/TN", &task, "/F"]);
+                let stop_err = stop_mount(&wcfg, &acc.remote).err();
+                if stop_err.is_some() {
+                    // Keep the task so the account can still be stopped/retried later.
+                    notify_drive_removed_if_absent(&acc.drive_letter);
+                } else {
+                    let task = acc.task_name();
+                    let _ = run_hidden("schtasks", &["/Delete", "/TN", &task, "/F"]);
+                }
                 let mounts = list_rclone_mounts();
-                let _ = done_tx.send(WorkerMsg::Done(JobOutcome::Remove { idx, acc, mounts }));
+                let _ = done_tx.send(WorkerMsg::Done(JobOutcome::Remove {
+                    idx,
+                    acc,
+                    stop_err,
+                    mounts,
+                }));
                 wake.request_repaint();
             }
             Job::Sync { cfg, ctx } => {
@@ -2972,16 +3124,25 @@ impl App {
                     }
                 }
             }
-            JobOutcome::Remove { idx, acc, mounts } => {
+            JobOutcome::Remove {
+                idx,
+                acc,
+                stop_err,
+                mounts,
+            } => {
                 self.mounts = mounts;
-                if idx < self.cfg.accounts.len() && self.cfg.accounts[idx].remote == acc.remote {
-                    self.cfg.accounts.remove(idx);
+                if let Some(e) = stop_err {
+                    self.set_msg(false, format!("Could not remove '{}': {}", acc.remote, e));
+                } else {
+                    if idx < self.cfg.accounts.len() && self.cfg.accounts[idx].remote == acc.remote {
+                        self.cfg.accounts.remove(idx);
+                    }
+                    let _ = save_config(&self.cfg);
+                    self.set_msg(
+                        true,
+                        format!("Removed '{}' (the rclone remote itself was kept).", acc.remote),
+                    );
                 }
-                let _ = save_config(&self.cfg);
-                self.set_msg(
-                    true,
-                    format!("Removed '{}' (the rclone remote itself was kept).", acc.remote),
-                );
             }
             JobOutcome::Sync { ctx, errs, mounts } => {
                 self.mounts = mounts;
@@ -4753,7 +4914,7 @@ mod tests {
     }
 
     #[test]
-    fn task_xml_stamps_v3_marker_exe_and_rclone() {
+    fn task_xml_stamps_v4_marker_exe_and_rclone() {
         let acc = Account::new_drive(
             "gdrive".to_string(),
             "G".to_string(),
@@ -4764,15 +4925,18 @@ mod tests {
         let exe = "C:\\Tools\\MountStorage.exe";
         let rclone = "C:\\Tools\\bin\\rclone.exe";
         let xml = task_xml(&acc, rclone, exe);
+        assert!(xml.contains("[mountstorage-helper-v4]"));
         assert!(xml.contains(HELPER_MARKER));
         assert!(!xml.contains(LEGACY_HELPER_MARKER));
+        assert!(!xml.contains("--network-mode"));
         assert!(xml.contains("--mount-helper &quot;C:\\Tools\\bin\\rclone.exe&quot; mount gdrive: G:"));
+        assert!(xml.contains("--volname &quot;Google Drive&quot;"));
         assert!(xml.contains("<Command>C:\\Tools\\MountStorage.exe</Command>"));
         assert!(task_xml_is_helper(&xml, exe, rclone));
     }
 
     #[test]
-    fn task_xml_helper_check_accepts_v3_and_rejects_legacy_or_wrong_paths() {
+    fn task_xml_helper_check_accepts_v4_and_rejects_legacy_or_wrong_paths() {
         let acc = Account::new_drive(
             "gdrive".to_string(),
             "G".to_string(),
@@ -4791,6 +4955,16 @@ mod tests {
         assert!(!task_xml_is_helper(&xml, exe, other_rclone));
         // Wrong exe path must not validate.
         assert!(!task_xml_is_helper(&xml, "C:\\Old\\gdrive_manager.exe", rclone));
+        // v3 helper tasks used --network-mode and must be migrated.
+        let v3_xml = xml
+            .replace(HELPER_MARKER, "[mountstorage-helper-v3]")
+            .replace(
+                "--vfs-cache-mode off --links",
+                "--vfs-cache-mode off --network-mode --links",
+            );
+        assert!(v3_xml.contains("--network-mode"));
+        assert!(!v3_xml.contains(HELPER_MARKER));
+        assert!(!task_xml_is_helper(&v3_xml, exe, rclone));
         // Legacy v2 helper task must be migrated.
         let legacy_xml = xml
             .replace(HELPER_MARKER, LEGACY_HELPER_MARKER)
@@ -4803,6 +4977,23 @@ mod tests {
             rclone
         );
         assert!(!task_xml_is_helper(&direct, exe, rclone));
+    }
+
+    #[test]
+    fn drive_helpers_parse_letters_and_roots() {
+        assert_eq!(drive_letter_index("g"), Some(6));
+        assert_eq!(drive_letter_index("G:"), Some(6));
+        assert_eq!(drive_letter_index("G:\\"), Some(6));
+        assert_eq!(drive_letter_index(" g: "), Some(6));
+        assert_eq!(drive_letter_index(""), None);
+        assert_eq!(drive_letter_index(":"), None);
+        assert_eq!(drive_letter_index("GG"), None);
+        assert_eq!(drive_letter_index("7"), None);
+        assert_eq!(drive_letter_index("G:x"), None);
+        assert_eq!(drive_root_wide("g"), Some(wide("G:\\")));
+        assert_eq!(drive_root_wide("G:"), Some(wide("G:\\")));
+        assert_eq!(drive_root_wide(""), None);
+        assert_eq!(drive_root_wide("1"), None);
     }
 
     fn blank_cfg() -> Config {
