@@ -1,0 +1,5071 @@
+#![windows_subsystem = "windows"]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use eframe::egui;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use serde::{Deserialize, Serialize};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+mod providers;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CONFIG_FILE: &str = "mountstorage.json";
+const LEGACY_CONFIG_FILE: &str = "gdrive_manager.json";
+const LOG_FILE: &str = "manager.log";
+const PS_LIST_MOUNTS: &str = "Get-CimInstance Win32_Process -Filter \"Name='rclone.exe'\" | ForEach-Object { $_.ProcessId.ToString() + '|' + $_.CommandLine }";
+const HELPER_MARKER: &str = "[mountstorage-helper-v3]";
+const LEGACY_HELPER_MARKER: &str = "[gdrive_manager-helper-v2]";
+const CONFIG_VERSION: u32 = 2;
+const SW_SHOW: i32 = 5;
+const SW_RESTORE: i32 = 9;
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut c_void,
+        lpOperation: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> *mut c_void;
+}
+
+const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+
+#[repr(C)]
+#[allow(non_snake_case, dead_code)]
+struct ProcessEntry32W {
+    dwSize: u32,
+    cntUsage: u32,
+    th32ProcessID: u32,
+    th32DefaultHeapID: usize,
+    th32ModuleID: u32,
+    cntThreads: u32,
+    th32ParentProcessID: u32,
+    pcPriClassBase: i32,
+    dwFlags: u32,
+    szExeFile: [u16; 260],
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLogicalDrives() -> u32;
+    fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> isize;
+    fn Process32FirstW(hSnapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(hSnapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+    fn CloseHandle(hObject: isize) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn ShowWindow(hwnd: isize, nCmdShow: i32) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
+}
+
+fn logical_drives_mask() -> u32 {
+    unsafe { GetLogicalDrives() }
+}
+
+// Fast list of running rclone.exe PIDs (Toolhelp32 snapshot, no child process).
+fn rclone_pids() -> Vec<u32> {
+    let mut pids = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == 0 || snap == -1 {
+            return pids;
+        }
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<ProcessEntry32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case("rclone.exe") {
+                    pids.push(entry.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    pids
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn shell_open(target: &str) -> bool {
+    let op = wide("open");
+    let file = wide(target);
+    unsafe {
+        let h = ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
+        (h as isize) > 32
+    }
+}
+
+// ---------------------------------------------------------------- config
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Config {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    accounts: Vec<Account>,
+    #[serde(default)]
+    rclone_path: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Account {
+    #[serde(default = "default_backend")]
+    backend: String,
+    #[serde(default = "default_provider_label")]
+    provider_label: String,
+    #[serde(default = "default_auth")]
+    auth: String,
+    #[serde(default)]
+    remote: String,
+    #[serde(default)]
+    drive_letter: String,
+    #[serde(default = "default_volume")]
+    volume_name: String,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    task_name: String,
+}
+
+fn default_volume() -> String {
+    "Google Drive".to_string()
+}
+
+fn default_backend() -> String {
+    "drive".to_string()
+}
+
+fn default_provider_label() -> String {
+    "Google Drive".to_string()
+}
+
+fn default_auth() -> String {
+    "oauth".to_string()
+}
+
+impl Account {
+    fn new_drive(remote: String, drive_letter: String, volume: String, enabled: bool, task_name: String) -> Account {
+        Account {
+            backend: default_backend(),
+            provider_label: default_provider_label(),
+            auth: default_auth(),
+            remote,
+            drive_letter,
+            volume_name: volume,
+            enabled,
+            task_name,
+        }
+    }
+
+    fn task_name(&self) -> String {
+        let stored = self.task_name.trim();
+        if stored.is_empty() {
+            format!("Rclone Mount {}", self.remote)
+        } else {
+            stored.to_string()
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            version: CONFIG_VERSION,
+            accounts: Vec::new(),
+            rclone_path: None,
+        }
+    }
+}
+
+fn base_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn config_path() -> PathBuf {
+    base_dir().join(CONFIG_FILE)
+}
+
+fn legacy_config_path() -> PathBuf {
+    base_dir().join(LEGACY_CONFIG_FILE)
+}
+
+fn bundled_rclone_path() -> Option<String> {
+    let p = base_dir().join("bin").join("rclone.exe");
+    if p.is_file() {
+        Some(p.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
+fn seed_config() -> Config {
+    Config {
+        version: CONFIG_VERSION,
+        accounts: vec![Account::new_drive(
+            "gdrive".to_string(),
+            "G".to_string(),
+            "Google Drive".to_string(),
+            true,
+            "Rclone Google Drive Mount".to_string(),
+        )],
+        rclone_path: None,
+    }
+}
+
+fn save_config(cfg: &Config) -> io::Result<()> {
+    let mut to_save = cfg.clone();
+    to_save.version = CONFIG_VERSION;
+    let text = serde_json::to_string_pretty(&to_save)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let final_path = config_path();
+    let tmp_path = final_path.with_file_name(format!("{}.tmp", CONFIG_FILE));
+    let write_res = (|| -> io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    match fs::rename(&tmp_path, &final_path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            // std::fs::rename uses MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows.
+            // If a filesystem or transient sharing conflict rejects replacing the
+            // destination, fall back to remove-then-rename instead of leaving the tmp file.
+            match fs::remove_file(&final_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "could not replace {} after rename failed ({}): {}",
+                            final_path.display(),
+                            rename_err,
+                            e
+                        ),
+                    ));
+                }
+            }
+            match fs::rename(&tmp_path, &final_path) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+fn load_config() -> Config {
+    if let Ok(text) = fs::read_to_string(config_path()) {
+        if let Ok(mut cfg) = serde_json::from_str::<Config>(&text) {
+            let migrated = cfg.version != CONFIG_VERSION;
+            if migrated {
+                cfg.version = CONFIG_VERSION;
+                let _ = save_config(&cfg);
+            }
+            return cfg;
+        }
+    }
+
+    // Missing/unreadable current config: try the legacy gdrive_manager.json.
+    let mut cfg = match fs::read_to_string(legacy_config_path()) {
+        Ok(text) => serde_json::from_str::<Config>(&text).unwrap_or_else(|_| seed_config()),
+        Err(_) => seed_config(),
+    };
+    cfg.version = CONFIG_VERSION;
+    // A legacy config always migrates to the bundled rclone-extra binary.
+    if let Some(bundled) = bundled_rclone_path() {
+        cfg.rclone_path = Some(bundled);
+    }
+    let _ = save_config(&cfg);
+    cfg
+}
+
+// ---------------------------------------------------------------- OAuth presets
+
+const PRESETS_FILE: &str = "mountstorage_oauth_presets.json";
+const LEGACY_PRESETS_FILE: &str = "gdrive_oauth_presets.json";
+
+fn default_preset_backend() -> String {
+    "drive".to_string()
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct OAuthPreset {
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_preset_backend")]
+    backend: String,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    client_secret: String,
+}
+
+impl Default for OAuthPreset {
+    fn default() -> Self {
+        OAuthPreset {
+            name: String::new(),
+            backend: default_preset_backend(),
+            client_id: String::new(),
+            client_secret: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct PresetFile {
+    #[serde(default)]
+    presets: Vec<OAuthPreset>,
+}
+
+fn presets_path() -> PathBuf {
+    base_dir().join(PRESETS_FILE)
+}
+
+fn legacy_presets_path() -> PathBuf {
+    base_dir().join(LEGACY_PRESETS_FILE)
+}
+
+fn parse_presets(text: &str) -> Vec<OAuthPreset> {
+    let mut presets = serde_json::from_str::<PresetFile>(text)
+        .map(|f| f.presets)
+        .unwrap_or_default();
+    for p in &mut presets {
+        if p.backend.trim().is_empty() {
+            p.backend = default_preset_backend();
+        }
+    }
+    presets
+}
+
+// Missing or unreadable file is a normal empty state; load never creates it.
+// Legacy gdrive_oauth_presets.json is read once and migrated to the new file.
+fn load_presets() -> Vec<OAuthPreset> {
+    if let Ok(text) = fs::read_to_string(presets_path()) {
+        return parse_presets(&text);
+    }
+    match fs::read_to_string(legacy_presets_path()) {
+        Ok(text) => {
+            let presets = parse_presets(&text);
+            let _ = save_presets(&presets);
+            presets
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+fn save_presets(presets: &[OAuthPreset]) -> io::Result<()> {
+    let file = PresetFile {
+        presets: presets.to_vec(),
+    };
+    let text = serde_json::to_string_pretty(&file)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let final_path = presets_path();
+    let tmp_path = final_path.with_file_name(format!("{}.tmp", PRESETS_FILE));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(text.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    match fs::rename(&tmp_path, &final_path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            match fs::remove_file(&final_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "could not replace {} after rename failed ({}): {}",
+                            final_path.display(),
+                            rename_err,
+                            e
+                        ),
+                    ));
+                }
+            }
+            match fs::rename(&tmp_path, &final_path) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+fn find_preset<'a>(presets: &'a [OAuthPreset], backend: &str, name: &str) -> Option<&'a OAuthPreset> {
+    let name = name.trim();
+    let backend = backend.trim();
+    if name.is_empty() {
+        return None;
+    }
+    presets.iter().find(|p| {
+        p.backend.trim().eq_ignore_ascii_case(backend) && p.name.trim().eq_ignore_ascii_case(name)
+    })
+}
+
+fn upsert_preset(
+    presets: &mut Vec<OAuthPreset>,
+    backend: &str,
+    name: &str,
+    client_id: &str,
+    client_secret: &str,
+) -> Result<(), String> {
+    let backend = backend.trim();
+    let name = name.trim();
+    let client_id = client_id.trim();
+    let client_secret = client_secret.trim();
+    if name.is_empty() {
+        return Err("Preset name is required.".to_string());
+    }
+    if name.eq_ignore_ascii_case("None") {
+        return Err("Preset name 'None' is reserved.".to_string());
+    }
+    if client_id.is_empty() {
+        return Err("Client ID is required to save a preset.".to_string());
+    }
+    if let Some(existing) = presets.iter_mut().find(|p| {
+        p.backend.trim().eq_ignore_ascii_case(backend) && p.name.trim().eq_ignore_ascii_case(name)
+    }) {
+        existing.name = name.to_string();
+        existing.client_id = client_id.to_string();
+        existing.client_secret = client_secret.to_string();
+    } else {
+        presets.push(OAuthPreset {
+            name: name.to_string(),
+            backend: backend.to_string(),
+            client_id: client_id.to_string(),
+            client_secret: client_secret.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn remove_preset(presets: &mut Vec<OAuthPreset>, backend: &str, name: &str) -> bool {
+    let name = name.trim();
+    let backend = backend.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let before = presets.len();
+    presets.retain(|p| {
+        !(p.backend.trim().eq_ignore_ascii_case(backend) && p.name.trim().eq_ignore_ascii_case(name))
+    });
+    presets.len() != before
+}
+
+fn find_account<'a>(cfg: &'a Config, remote: &str) -> Option<&'a Account> {
+    cfg.accounts
+        .iter()
+        .find(|a| a.remote == remote)
+        .or_else(|| cfg.accounts.iter().find(|a| a.remote.eq_ignore_ascii_case(remote)))
+}
+
+fn find_account_mut<'a>(cfg: &'a mut Config, remote: &str) -> Option<&'a mut Account> {
+    let pos = cfg
+        .accounts
+        .iter()
+        .position(|a| a.remote == remote)
+        .or_else(|| {
+            cfg.accounts
+                .iter()
+                .position(|a| a.remote.eq_ignore_ascii_case(remote))
+        })?;
+    cfg.accounts.get_mut(pos)
+}
+
+fn resolve_rclone(cfg: &Config) -> Option<String> {
+    if let Some(bundled) = bundled_rclone_path() {
+        return Some(bundled);
+    }
+    let local = base_dir().join("rclone.exe");
+    if local.is_file() {
+        return Some(local.to_string_lossy().to_string());
+    }
+    if let Some(p) = cfg.rclone_path.as_deref() {
+        if Path::new(p).is_file() {
+            return Some(p.to_string());
+        }
+    }
+    if let Ok(out) = run_hidden("where.exe", &["rclone"]) {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let line = line.trim();
+                if !line.is_empty() && Path::new(line).is_file() {
+                    return Some(line.to_string());
+                }
+            }
+        }
+    }
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        cands.push(PathBuf::from(local).join("Microsoft\\WinGet\\Links\\rclone.exe"));
+    }
+    cands.push(PathBuf::from("C:\\Program Files\\rclone\\rclone.exe"));
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        cands.push(PathBuf::from(profile).join("scoop\\shims\\rclone.exe"));
+    }
+    for c in cands {
+        if c.is_file() {
+            return Some(c.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+fn ensure_rclone_in_config(cfg: &mut Config) -> Option<String> {
+    let resolved = resolve_rclone(cfg);
+    if resolved != cfg.rclone_path {
+        cfg.rclone_path = resolved.clone();
+        let _ = save_config(cfg);
+    }
+    resolved
+}
+
+// ---------------------------------------------------------------- process helpers
+
+fn run_hidden(program: &str, args: &[&str]) -> io::Result<Output> {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+}
+
+fn run_hidden_owned(program: &str, args: &[String]) -> io::Result<Output> {
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    run_hidden(program, &refs)
+}
+
+/// Raw stdout + stderr lines without logging or leaking them.
+fn output_text(out: &Output) -> String {
+    let so = String::from_utf8_lossy(&out.stdout);
+    let se = String::from_utf8_lossy(&out.stderr);
+    format!("{}\n{}", so, se)
+}
+
+fn combined_output(out: &Output) -> String {
+    let so = String::from_utf8_lossy(&out.stdout);
+    let se = String::from_utf8_lossy(&out.stderr);
+    let mut s = String::new();
+    for part in [so.trim(), se.trim()] {
+        if !part.is_empty() {
+            if !s.is_empty() {
+                s.push(' ');
+            }
+            s.push_str(part);
+        }
+    }
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > 300 {
+        format!("{}...", s.chars().take(300).collect::<String>())
+    } else {
+        s
+    }
+}
+
+fn utc_now_string() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mth <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}Z",
+        yr,
+        mth,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+fn log_lines(tag: &str, lines: &[String]) {
+    let mut s = format!("[{}] {}\r\n", utc_now_string(), tag);
+    for l in lines {
+        s.push_str(l);
+        s.push_str("\r\n");
+    }
+    let path = base_dir().join(LOG_FILE);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(s.as_bytes());
+    }
+}
+
+fn list_rclone_mounts() -> Vec<(u32, String)> {
+    let mut result = Vec::new();
+    let out = match run_hidden(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", PS_LIST_MOUNTS],
+    ) {
+        Ok(o) => o,
+        Err(_) => return result,
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some((pid_s, cmd)) = line.split_once('|') {
+            if let Ok(pid) = pid_s.trim().parse::<u32>() {
+                result.push((pid, cmd.to_string()));
+            }
+        }
+    }
+    result
+}
+
+fn pids_for_remote(mounts: &[(u32, String)], remote: &str) -> Vec<u32> {
+    let needle = format!("mount {}:", remote);
+    mounts
+        .iter()
+        .filter(|(_, cmd)| cmd.contains(&needle))
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+fn pid_for_remote(mounts: &[(u32, String)], remote: &str) -> Option<u32> {
+    pids_for_remote(mounts, remote).into_iter().next()
+}
+
+fn status_text(mounts: &[(u32, String)], remote: &str) -> String {
+    match pid_for_remote(mounts, remote) {
+        Some(pid) => format!("Running (PID {})", pid),
+        None => "Stopped".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------- scheduled tasks
+
+fn task_exists(name: &str) -> bool {
+    match run_hidden("schtasks", &["/Query", "/TN", name]) {
+        Ok(o) => o.status.success(),
+        Err(_) => false,
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn task_xml(acc: &Account, rclone: &str, exe: &str) -> String {
+    let user = format!(
+        "{}\\{}",
+        std::env::var("USERDOMAIN").unwrap_or_default(),
+        std::env::var("USERNAME").unwrap_or_default()
+    );
+    let mut volume = acc.volume_name.trim().to_string();
+    if volume.is_empty() {
+        volume = "Google Drive".to_string();
+    }
+    volume = volume.replace('"', "'");
+    let args = format!(
+        "--mount-helper \"{}\" mount {}: {}: --vfs-cache-mode off --network-mode --links --volname \"{}\" --no-console",
+        rclone, acc.remote, acc.drive_letter, volume
+    );
+    let cmd_x = xml_escape(exe);
+    let args_x = xml_escape(&args);
+    let user_x = xml_escape(&user);
+    let desc_x = xml_escape(HELPER_MARKER);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>{desc_x}</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user_x}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user_x}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <Duration>PT10M</Duration>
+      <WaitTimeout>PT1H</WaitTimeout>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{cmd_x}</Command>
+      <Arguments>{args_x}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+fn decode_task_output(bytes: &[u8]) -> String {
+    let nul_count = bytes.iter().filter(|&&b| b == 0).count();
+    if bytes.len() >= 2 && nul_count * 4 >= bytes.len() {
+        let body = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
+        let units: Vec<u16> = body
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let body = bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .or_else(|| bytes.strip_prefix(&[0xFF, 0xFE]))
+        .unwrap_or(bytes);
+    String::from_utf8_lossy(body).into_owned()
+}
+
+fn task_xml_is_helper(xml: &str, exe: &str, rclone: &str) -> bool {
+    let hay = xml.to_ascii_lowercase();
+    let marker_l = HELPER_MARKER.to_ascii_lowercase();
+    let legacy_l = LEGACY_HELPER_MARKER.to_ascii_lowercase();
+    if hay.contains(&legacy_l) && !hay.contains(&marker_l) {
+        // gdrive_manager v2 helper tasks are recreated with the new helper.
+        return false;
+    }
+    let exe_l = exe.to_ascii_lowercase();
+    let exe_x = xml_escape(exe).to_ascii_lowercase();
+    let rclone_l = rclone.to_ascii_lowercase();
+    let rclone_x = xml_escape(rclone).to_ascii_lowercase();
+    hay.contains("--mount-helper")
+        && hay.contains(&marker_l)
+        && (hay.contains(&exe_l) || hay.contains(&exe_x))
+        && (hay.contains(&rclone_l) || hay.contains(&rclone_x))
+}
+
+fn ensure_task(acc: &Account, rclone: &str) -> Result<(), String> {
+    let task = acc.task_name();
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Could not locate current executable: {}", e))?
+        .to_string_lossy()
+        .to_string();
+    if task_exists(&task) {
+        let valid = run_hidden("schtasks", &["/Query", "/TN", &task, "/XML"])
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| task_xml_is_helper(&decode_task_output(&o.stdout), &exe, rclone))
+            .unwrap_or(false);
+        if valid {
+            return Ok(());
+        }
+        log_lines(
+            "task: migrate",
+            &[format!("'{}': recreating with mount helper", task)],
+        );
+        let _ = run_hidden("schtasks", &["/End", "/TN", &task]);
+    }
+    let xml = task_xml(acc, rclone, &exe);
+    let path = std::env::temp_dir().join(format!("mountstorage_task_{}.xml", std::process::id()));
+    let mut bytes: Vec<u8> = vec![0xFF, 0xFE];
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    fs::write(&path, &bytes).map_err(|e| format!("Could not write temporary task XML: {}", e))?;
+    let path_s = path.to_string_lossy().to_string();
+    let out = run_hidden("schtasks", &["/Create", "/TN", &task, "/XML", &path_s, "/F"]);
+    let _ = fs::remove_file(&path);
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "schtasks /Create failed for '{}': {}",
+            task,
+            combined_output(&o)
+        )),
+        Err(e) => Err(format!("Could not run schtasks: {}", e)),
+    }
+}
+
+fn set_task_enabled(name: &str, enabled: bool) -> Result<(), String> {
+    let flag = if enabled { "/ENABLE" } else { "/DISABLE" };
+    match run_hidden("schtasks", &["/Change", "/TN", name, flag]) {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "schtasks /Change {} failed for '{}': {}",
+            flag,
+            name,
+            combined_output(&o)
+        )),
+        Err(e) => Err(format!("Could not run schtasks: {}", e)),
+    }
+}
+
+fn sync_tasks(cfg: &Config) -> Vec<String> {
+    let mut errs = Vec::new();
+    let Some(rclone) = cfg
+        .rclone_path
+        .clone()
+        .filter(|p| Path::new(p).is_file())
+        .or_else(|| resolve_rclone(cfg))
+    else {
+        errs.push("rclone.exe not found (PATH, WinGet Links, Program Files\\rclone, scoop shims)".to_string());
+        return errs;
+    };
+    for acc in &cfg.accounts {
+        let task = acc.task_name();
+        if let Err(e) = ensure_task(acc, &rclone) {
+            errs.push(format!("{}: {}", task, e));
+            continue;
+        }
+        if let Err(e) = set_task_enabled(&task, acc.enabled) {
+            errs.push(format!("{}: {}", task, e));
+        }
+    }
+    errs
+}
+
+// ---------------------------------------------------------------- mount control
+
+fn cancel_requested(cancel: Option<&AtomicBool>) -> bool {
+    cancel
+        .map(|c| c.load(Ordering::SeqCst))
+        .unwrap_or(false)
+}
+
+fn start_mount(
+    cfg: &Config,
+    remote: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    if cancel_requested(cancel) {
+        return Err("cancelled".to_string());
+    }
+    let acc = find_account(cfg, remote).ok_or_else(|| format!("Account '{}' not found in config.", remote))?;
+    let rclone = cfg
+        .rclone_path
+        .clone()
+        .filter(|p| Path::new(p).is_file())
+        .or_else(|| resolve_rclone(cfg))
+        .ok_or_else(|| "rclone.exe was not found (PATH, WinGet Links, Program Files\\rclone, scoop shims).".to_string())?;
+    let task = acc.task_name();
+    ensure_task(acc, &rclone)?;
+    if cancel_requested(cancel) {
+        return Err("cancelled".to_string());
+    }
+    set_task_enabled(&task, true)?;
+
+    let result = (|| -> Result<String, String> {
+        if cancel_requested(cancel) {
+            return Err("cancelled".to_string());
+        }
+        if let Some(pid) = pid_for_remote(&list_rclone_mounts(), &acc.remote) {
+            return Ok(format!("Running (PID {})", pid));
+        }
+
+        let before = rclone_pids();
+        let try_run = || -> bool {
+            if cancel_requested(cancel) {
+                return false;
+            }
+            run_hidden("schtasks", &["/Run", "/TN", &task])
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        let mut started = try_run();
+        if cancel_requested(cancel) {
+            return Err("cancelled".to_string());
+        }
+        if !started {
+            let _ = run_hidden("schtasks", &["/End", "/TN", &task]);
+            let mounts = list_rclone_mounts();
+            for pid in pids_for_remote(&mounts, &acc.remote) {
+                let _ = run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]);
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            if cancel_requested(cancel) {
+                return Err("cancelled".to_string());
+            }
+            started = try_run();
+            if cancel_requested(cancel) {
+                return Err("cancelled".to_string());
+            }
+        }
+        if !started {
+            return Err(format!(
+                "Could not start scheduled task '{}'. Check that drive {}: is free, the remote '{}' is configured in rclone, and WinFsp is installed.",
+                task, acc.drive_letter, acc.remote
+            ));
+        }
+
+        // Fast wait for a new rclone.exe process via Toolhelp32 (200 ms poll, 8 s cap),
+        // then one CIM query to confirm which remote that process mounts.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if cancel_requested(cancel) {
+                return Err("cancelled".to_string());
+            }
+            let pids = rclone_pids();
+            if pids.iter().any(|pid| !before.contains(pid)) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if cancel_requested(cancel) {
+            return Err("cancelled".to_string());
+        }
+        let mounts = list_rclone_mounts();
+        if let Some(pid) = pid_for_remote(&mounts, &acc.remote) {
+            return Ok(format!("Running (PID {})", pid));
+        }
+        Err(format!(
+            "The task '{}' started, but no rclone mount for '{}' appeared within 8 seconds. Check that drive {}: is free, the remote '{}' is configured in rclone, and WinFsp is installed.",
+            task, acc.remote, acc.drive_letter, acc.remote
+        ))
+    })();
+
+    if result.is_err() {
+        // Restore the task to the persisted intent when On fails or is cancelled.
+        let _ = set_task_enabled(&task, acc.enabled);
+    }
+    result
+}
+
+fn stop_mount(cfg: &Config, remote: &str) -> Result<String, String> {
+    let acc = find_account(cfg, remote).ok_or_else(|| format!("Account '{}' not found in config.", remote))?;
+    let task = acc.task_name();
+    let _ = run_hidden("schtasks", &["/End", "/TN", &task]);
+    let _ = set_task_enabled(&task, false);
+    let pids = pids_for_remote(&list_rclone_mounts(), &acc.remote);
+    for pid in &pids {
+        let _ = run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]);
+    }
+    if pids.is_empty() {
+        return Ok("Stopped".to_string());
+    }
+    // Fast wait for the killed PIDs to disappear via Toolhelp32 (150 ms poll, 5 s cap).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let alive = rclone_pids();
+        if !pids.iter().any(|pid| alive.contains(pid)) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    // One final CIM check for any rclone process still mounting this remote.
+    let still = pids_for_remote(&list_rclone_mounts(), &acc.remote);
+    if still.is_empty() {
+        return Ok("Stopped".to_string());
+    }
+    Err(format!(
+        "rclone mount for '{}' is still running (PID {:?}) after the stop attempt.",
+        acc.remote, still
+    ))
+}
+
+// Tray Close / no-tray window close cleanup: stop only this config's managed mounts,
+// then align each task's enabled state with cfg.enabled without saving config.
+fn shutdown_managed_mounts() -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let cfg = load_config();
+
+    for acc in &cfg.accounts {
+        let task = acc.task_name();
+        match run_hidden("schtasks", &["/End", "/TN", &task]) {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => lines.push(format!(
+                "task '{}' /End failed: {}",
+                task,
+                combined_output(&o)
+            )),
+            Err(e) => lines.push(format!("task '{}' /End spawn error: {}", task, e)),
+        }
+    }
+
+    let mounts = list_rclone_mounts();
+    let mut targets: BTreeSet<u32> = BTreeSet::new();
+    for acc in &cfg.accounts {
+        for pid in pids_for_remote(&mounts, &acc.remote) {
+            targets.insert(pid);
+        }
+    }
+    for pid in &targets {
+        match run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]) {
+            Ok(o) if o.status.success() => lines.push(format!("killed PID {}", pid)),
+            Ok(o) => lines.push(format!(
+                "taskkill PID {} failed: {}",
+                pid,
+                combined_output(&o)
+            )),
+            Err(e) => lines.push(format!("taskkill PID {} spawn error: {}", pid, e)),
+        }
+    }
+    if !targets.is_empty() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = rclone_pids();
+            let remaining: Vec<u32> = targets
+                .iter()
+                .copied()
+                .filter(|p| alive.contains(p))
+                .collect();
+            if remaining.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                lines.push(format!("still running after first wait: {:?}", remaining));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    // Second pass catches an rclone process that surfaced while a Start was in flight.
+    std::thread::sleep(Duration::from_millis(250));
+    let mounts2 = list_rclone_mounts();
+    let mut targets2: BTreeSet<u32> = BTreeSet::new();
+    for acc in &cfg.accounts {
+        for pid in pids_for_remote(&mounts2, &acc.remote) {
+            targets2.insert(pid);
+        }
+    }
+    for pid in &targets2 {
+        match run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]) {
+            Ok(o) if o.status.success() => lines.push(format!("killed PID {} (second pass)", pid)),
+            Ok(o) => lines.push(format!(
+                "taskkill PID {} failed (second pass): {}",
+                pid,
+                combined_output(&o)
+            )),
+            Err(e) => lines.push(format!("taskkill PID {} spawn error (second pass): {}", pid, e)),
+        }
+    }
+    if !targets2.is_empty() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let alive = rclone_pids();
+            let remaining: Vec<u32> = targets2
+                .iter()
+                .copied()
+                .filter(|p| alive.contains(p))
+                .collect();
+            if remaining.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                lines.push(format!("still running after second wait: {:?}", remaining));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    // Final pass: an in-flight /Run can start a new helper/rclone after the second check.
+    for acc in &cfg.accounts {
+        let task = acc.task_name();
+        match run_hidden("schtasks", &["/End", "/TN", &task]) {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => lines.push(format!(
+                "task '{}' final /End failed: {}",
+                task,
+                combined_output(&o)
+            )),
+            Err(e) => lines.push(format!("task '{}' final /End spawn error: {}", task, e)),
+        }
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    let mounts3 = list_rclone_mounts();
+    let mut targets3: BTreeSet<u32> = BTreeSet::new();
+    for acc in &cfg.accounts {
+        for pid in pids_for_remote(&mounts3, &acc.remote) {
+            targets3.insert(pid);
+        }
+    }
+    for pid in &targets3 {
+        match run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]) {
+            Ok(o) if o.status.success() => {
+                lines.push(format!("killed PID {} (final pass)", pid))
+            }
+            Ok(o) => lines.push(format!(
+                "taskkill PID {} failed (final pass): {}",
+                pid,
+                combined_output(&o)
+            )),
+            Err(e) => lines.push(format!(
+                "taskkill PID {} spawn error (final pass): {}",
+                pid, e
+            )),
+        }
+    }
+    if !targets3.is_empty() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let alive = rclone_pids();
+            let remaining: Vec<u32> = targets3
+                .iter()
+                .copied()
+                .filter(|p| alive.contains(p))
+                .collect();
+            if remaining.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                lines.push(format!("still running after final wait: {:?}", remaining));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if targets.is_empty() && targets2.is_empty() && targets3.is_empty() {
+        lines.push("no managed rclone mounts running".to_string());
+    }
+
+    for acc in &cfg.accounts {
+        let task = acc.task_name();
+        match set_task_enabled(&task, acc.enabled) {
+            Ok(()) => lines.push(format!("task '{}' enabled={}", task, acc.enabled)),
+            Err(e) => lines.push(format!("task '{}' enabled sync failed: {}", task, e)),
+        }
+    }
+    lines
+}
+
+// Scheduled-task entry point: runs before config, tray or eframe initialization.
+fn run_mount_helper(args: &[String]) -> i32 {
+    let Some(program) = args.first() else {
+        log_lines("mount-helper", &["missing rclone path".to_string()]);
+        return 1;
+    };
+    let rest = &args[1..];
+    let mut cmd = Command::new(program);
+    cmd.args(rest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            log_lines(
+                "mount-helper",
+                &[format!("spawn '{}' failed: {}", program, e)],
+            );
+            return 1;
+        }
+    };
+    match child.wait() {
+        Ok(status) => {
+            let code = status.code().unwrap_or(1);
+            if !status.success() {
+                log_lines(
+                    "mount-helper",
+                    &[format!(
+                        "'{}' exited with {}",
+                        program,
+                        status
+                            .code()
+                            .map(|c| format!("code {}", c))
+                            .unwrap_or_else(|| "no exit code".to_string())
+                    )],
+                );
+            }
+            code
+        }
+        Err(e) => {
+            log_lines(
+                "mount-helper",
+                &[format!("wait '{}' failed: {}", program, e)],
+            );
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- oauth helpers
+
+fn spawn_oauth(program: &str, args: &[String], log_path: &Path) -> io::Result<(Child, ChildStdin)> {
+    let file = File::create(log_path)?;
+    let err_file = file.try_clone()?;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(file))
+        .stderr(Stdio::from(err_file))
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "rclone stdin pipe unavailable"))?;
+    // Answer rclone's interactive confirmations (e.g. "Token already configured - replace it?").
+    let _ = stdin.write_all(b"y\ny\ny\ny\n");
+    let _ = stdin.flush();
+    Ok((child, stdin))
+}
+
+fn last_log_line(path: &Path) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let line = text
+        .lines()
+        .rev()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    line.chars().take(200).collect()
+}
+
+fn first_signin_url(text: &str) -> Option<String> {
+    let mut first_any: Option<String> = None;
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        let a = rest.find("http://").map(|p| (p, "http://"));
+        let b = rest.find("https://").map(|p| (p, "https://"));
+        let found = match (a, b) {
+            (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+        let Some((pos, scheme)) = found else { break };
+        let start = i + pos;
+        let tail = &text[start + scheme.len()..];
+        let end_rel = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}'))
+            .unwrap_or(tail.len());
+        let url = &text[start..start + scheme.len() + end_rel];
+        let url = url.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';'));
+        if url.len() > scheme.len() + 3 {
+            let lower = url.to_ascii_lowercase();
+            let loopback = lower.starts_with("http://127.0.0.1")
+                || lower.starts_with("http://localhost")
+                || lower.starts_with("http://[::1]")
+                || lower.starts_with("https://127.0.0.1")
+                || lower.starts_with("https://localhost");
+            if !loopback {
+                return Some(url.to_string());
+            }
+            if first_any.is_none() {
+                first_any = Some(url.to_string());
+            }
+        }
+        i = start + scheme.len() + end_rel;
+        if i <= start {
+            i = start + 1;
+        }
+    }
+    first_any
+}
+
+// ---------------------------------------------------------------- CLI
+
+fn run_cli(args: &[String]) -> i32 {
+    let cmd = args[0].to_ascii_lowercase();
+    let mut cfg = load_config();
+    // Ensure legacy OAuth presets are migrated even when only CLI runs.
+    let _ = load_presets();
+    match cmd.as_str() {
+        "--status" => {
+            let mounts = list_rclone_mounts();
+            let mut lines = Vec::new();
+            for acc in &cfg.accounts {
+                lines.push(format!(
+                    "{}:{}: {} enabled={}",
+                    acc.remote,
+                    acc.drive_letter,
+                    status_text(&mounts, &acc.remote),
+                    acc.enabled
+                ));
+            }
+            if lines.is_empty() {
+                lines.push("(no accounts configured)".to_string());
+            }
+            log_lines("--status", &lines);
+            0
+        }
+        "--on" | "--off" => {
+            let on = cmd == "--on";
+            let remote = match args.get(1).map(|s| s.trim().to_string()) {
+                Some(r) if !r.is_empty() => r,
+                _ => {
+                    log_lines(
+                        &cmd,
+                        &[format!(
+                            "Missing REMOTE argument. Usage: mountstorage.exe {} REMOTE",
+                            cmd
+                        )],
+                    );
+                    return 2;
+                }
+            };
+            if on {
+                let _ = ensure_rclone_in_config(&mut cfg);
+            }
+            let result = if on {
+                start_mount(&cfg, &remote, None)
+            } else {
+                stop_mount(&cfg, &remote)
+            };
+            let mut lines = Vec::new();
+            let code = match result {
+                Ok(text) => {
+                    let mut display = remote.clone();
+                    let mut found = false;
+                    if let Some(acc) = find_account_mut(&mut cfg, &remote) {
+                        acc.enabled = on;
+                        display = format!("{}:{}", acc.remote, acc.drive_letter);
+                        found = true;
+                    }
+                    if found {
+                        let _ = save_config(&cfg);
+                    }
+                    lines.push(format!("{}: {}", display, text));
+                    0
+                }
+                Err(e) => {
+                    lines.push(format!("{}: {}", remote, e));
+                    1
+                }
+            };
+            log_lines(&cmd, &lines);
+            code
+        }
+        "--sync" => {
+            let _ = ensure_rclone_in_config(&mut cfg);
+            let mut lines = Vec::new();
+            let mut ok = true;
+            match cfg.rclone_path.clone() {
+                None => {
+                    lines.push(
+                        "rclone.exe not found (PATH, WinGet Links, Program Files\\rclone, scoop shims)"
+                            .to_string(),
+                    );
+                    ok = false;
+                }
+                Some(rclone) => {
+                    for acc in &cfg.accounts {
+                        let task = acc.task_name();
+                        match ensure_task(acc, &rclone) {
+                            Ok(()) => match set_task_enabled(&task, acc.enabled) {
+                                Ok(()) => lines.push(format!(
+                                    "{}:{}: task '{}' ok, enabled={}",
+                                    acc.remote, acc.drive_letter, task, acc.enabled
+                                )),
+                                Err(e) => {
+                                    lines.push(format!(
+                                        "{}:{}: {}",
+                                        acc.remote, acc.drive_letter, e
+                                    ));
+                                    ok = false;
+                                }
+                            },
+                            Err(e) => {
+                                lines.push(format!("{}:{}: {}", acc.remote, acc.drive_letter, e));
+                                ok = false;
+                            }
+                        }
+                    }
+                    if cfg.accounts.is_empty() {
+                        lines.push("(no accounts configured)".to_string());
+                    }
+                }
+            }
+            log_lines("--sync", &lines);
+            if ok {
+                0
+            } else {
+                1
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn tray_present(ctx: &egui::Context, hwnd_slot: &AtomicIsize, present_requested: &AtomicBool) {
+    let hwnd = hwnd_slot.load(Ordering::SeqCst);
+    if hwnd == 0 {
+        return;
+    }
+    let cmd = if unsafe { IsIconic(hwnd) } != 0 {
+        SW_RESTORE
+    } else {
+        SW_SHOW
+    };
+    unsafe {
+        ShowWindow(hwnd, cmd);
+        SetForegroundWindow(hwnd);
+    }
+    present_requested.store(true, Ordering::SeqCst);
+    log_lines("tray: open", &[]);
+    ctx.request_repaint();
+}
+
+fn begin_tray_shutdown(
+    closing: &Arc<AtomicBool>,
+    oauth_pid: &Arc<AtomicU32>,
+    tag: &'static str,
+) {
+    if closing.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    log_lines(tag, &[]);
+    let pid = oauth_pid.swap(0, Ordering::SeqCst);
+    if pid != 0 {
+        match run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]) {
+            Ok(o) if o.status.success() => {
+                log_lines("tray: oauth", &[format!("killed OAuth PID {}", pid)])
+            }
+            Ok(o) => log_lines(
+                "tray: oauth",
+                &[format!(
+                    "taskkill OAuth PID {} failed: {}",
+                    pid,
+                    combined_output(&o)
+                )],
+            ),
+            Err(e) => log_lines(
+                "tray: oauth",
+                &[format!("taskkill OAuth PID {} spawn error: {}", pid, e)],
+            ),
+        }
+    }
+    std::thread::spawn(move || {
+        let lines = shutdown_managed_mounts();
+        log_lines("tray: shutdown", &lines);
+        std::process::exit(0);
+    });
+}
+
+fn build_tray() -> Result<(TrayIcon, MenuId, MenuId), String> {
+    let open_item = MenuItem::with_id("open", "Open", true, None);
+    let separator = PredefinedMenuItem::separator();
+    let close_item = MenuItem::with_id("close", "Close", true, None);
+    let open_id = open_item.id().clone();
+    let close_id = close_item.id().clone();
+    let menu = Menu::new();
+    menu.append(&open_item).map_err(|e| e.to_string())?;
+    menu.append(&separator).map_err(|e| e.to_string())?;
+    menu.append(&close_item).map_err(|e| e.to_string())?;
+    let icon = Icon::from_rgba(include_bytes!("../assets/icon_32.rgba").to_vec(), 32, 32)
+        .map_err(|e| format!("icon: {}", e))?;
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("MountStorage")
+        .with_icon(icon)
+        .with_menu_on_left_click(false)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok((tray, open_id, close_id))
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("--mount-helper") {
+        let code = run_mount_helper(&args[1..]);
+        std::process::exit(code);
+    }
+    if let Some(first) = args.first() {
+        let cmd = first.to_ascii_lowercase();
+        if matches!(cmd.as_str(), "--status" | "--on" | "--off" | "--sync") {
+            let code = run_cli(&args);
+            std::process::exit(code);
+        }
+    }
+    let (tray, open_id, close_id, tray_error) = match build_tray() {
+        Ok((tray, open_id, close_id)) => {
+            log_lines("tray: created", &[]);
+            (Some(tray), open_id, close_id, None)
+        }
+        Err(e) => {
+            log_lines("tray: creation failed", &[e.clone()]);
+            (None, MenuId::new("open"), MenuId::new("close"), Some(e))
+        }
+    };
+    let icon = eframe::egui::IconData {
+        rgba: include_bytes!("../assets/icon_256.rgba").to_vec(),
+        width: 256,
+        height: 256,
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1000.0, 660.0])
+            .with_min_inner_size([860.0, 560.0])
+            .with_icon(icon),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "MountStorage",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, tray, open_id, close_id, tray_error)))),
+    )
+}
+
+// ---------------------------------------------------------------- GUI
+
+const UI_BG: egui::Color32 = egui::Color32::from_rgb(15, 20, 27);
+const UI_PANEL: egui::Color32 = egui::Color32::from_rgb(21, 28, 38);
+const UI_CARD: egui::Color32 = egui::Color32::from_rgb(27, 36, 48);
+const UI_CARD_HOVER: egui::Color32 = egui::Color32::from_rgb(33, 44, 58);
+const UI_BORDER: egui::Color32 = egui::Color32::from_rgb(43, 56, 72);
+const UI_ACCENT: egui::Color32 = egui::Color32::from_rgb(79, 142, 247);
+const UI_TEXT: egui::Color32 = egui::Color32::from_rgb(230, 237, 243);
+const UI_MUTED: egui::Color32 = egui::Color32::from_rgb(139, 152, 169);
+const UI_GREEN: egui::Color32 = egui::Color32::from_rgb(52, 199, 123);
+const UI_AMBER: egui::Color32 = egui::Color32::from_rgb(242, 169, 59);
+const UI_RED: egui::Color32 = egui::Color32::from_rgb(240, 93, 94);
+
+#[derive(Clone, Copy)]
+enum RowAction {
+    Toggle(bool),
+    Open,
+    Reconnect,
+    Remove,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddStep {
+    PickProvider,
+    Configure,
+}
+
+struct AddForm {
+    step: AddStep,
+    search: String,
+    category: String,
+    catalog_idx: Option<usize>,
+    remote: String,
+    letter: String,
+    volume: String,
+    remote_edited: bool,
+    values: BTreeMap<String, String>,
+    preset_name: String,
+    error: String,
+    invalid_field: Option<String>,
+}
+
+struct ValidAdd {
+    remote: String,
+    letter: String,
+    volume: String,
+    backend: String,
+    provider_label: String,
+    auth: String,
+    values: Vec<(String, String)>,
+    form_idx: Option<usize>,
+}
+
+fn account_from_valid(v: &ValidAdd) -> Account {
+    Account {
+        backend: v.backend.clone(),
+        provider_label: v.provider_label.clone(),
+        auth: v.auth.clone(),
+        remote: v.remote.clone(),
+        drive_letter: v.letter.clone(),
+        volume_name: v.volume.clone(),
+        enabled: false,
+        task_name: String::new(),
+    }
+}
+
+enum FlowKind {
+    AddConnect {
+        letter: String,
+        volume: String,
+        backend: String,
+        provider_label: String,
+        auth: String,
+    },
+    Reconnect,
+}
+
+struct OAuthFlow {
+    kind: FlowKind,
+    remote: String,
+    provider_label: String,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    log_path: PathBuf,
+    log_name: String,
+    note: String,
+}
+
+enum SyncCtx {
+    Added(String),
+    Reconnected(String),
+}
+
+enum Job {
+    Startup { cfg: Config },
+    Refresh,
+    Start { idx: usize, acc: Account, rclone: Option<String> },
+    Stop { idx: usize, acc: Account },
+    Remove { idx: usize, acc: Account },
+    Sync { cfg: Config, ctx: SyncCtx },
+    AddPrecheck { form: AddForm, v: ValidAdd, rclone_path: Option<String> },
+}
+
+enum PrecheckOutcome {
+    Authorized { task_err: Option<String> },
+    NeedsReconnect,
+    NeedsCreateOAuth { args: Vec<String> },
+    Created { task_err: Option<String>, note: String },
+    Failed(String),
+}
+
+enum JobOutcome {
+    Startup {
+        rclone_path: Option<String>,
+        sync_errs: Vec<String>,
+        auto_errs: Vec<String>,
+        mounts: Vec<(u32, String)>,
+    },
+    Refresh {
+        mounts: Vec<(u32, String)>,
+    },
+    Start {
+        idx: usize,
+        acc: Account,
+        result: Result<String, String>,
+        mounts: Vec<(u32, String)>,
+    },
+    Stop {
+        idx: usize,
+        acc: Account,
+        result: Result<String, String>,
+        mounts: Vec<(u32, String)>,
+    },
+    Remove {
+        idx: usize,
+        acc: Account,
+        mounts: Vec<(u32, String)>,
+    },
+    Sync {
+        ctx: SyncCtx,
+        errs: Vec<String>,
+        mounts: Vec<(u32, String)>,
+    },
+    AddPrecheck {
+        form: AddForm,
+        v: ValidAdd,
+        rclone: Option<String>,
+        outcome: PrecheckOutcome,
+        mounts: Vec<(u32, String)>,
+    },
+}
+
+enum WorkerMsg {
+    Mounts(Vec<(u32, String)>),
+    Done(JobOutcome),
+}
+
+struct App {
+    cfg: Config,
+    presets: Vec<OAuthPreset>,
+    mounts: Vec<(u32, String)>,
+    message: String,
+    message_ok: bool,
+    add_form: Option<AddForm>,
+    oauth: Option<OAuthFlow>,
+    tray: Option<TrayIcon>,
+    job_tx: Sender<Job>,
+    job_rx: Receiver<WorkerMsg>,
+    busy: Option<String>,
+    hwnd: Arc<AtomicIsize>,
+    present_requested: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
+    closing_hidden: bool,
+    oauth_pid: Arc<AtomicU32>,
+    tray_error: Option<String>,
+}
+
+// Background worker: runs every slow process/file operation off the UI thread,
+// forwards results over the done channel and wakes egui for a repaint.
+fn worker_loop(
+    job_rx: Receiver<Job>,
+    done_tx: Sender<WorkerMsg>,
+    wake: egui::Context,
+    cancel: Arc<AtomicBool>,
+) {
+    while let Ok(job) = job_rx.recv() {
+        match job {
+            Job::Startup { cfg } => {
+                let mut wcfg = cfg;
+                let rclone_path = ensure_rclone_in_config(&mut wcfg);
+                let sync_errs = sync_tasks(&wcfg);
+                let mounts = list_rclone_mounts();
+                let _ = done_tx.send(WorkerMsg::Mounts(mounts.clone()));
+                wake.request_repaint();
+                let mut auto_errs: Vec<String> = Vec::new();
+                let count = wcfg.accounts.len();
+                for idx in 0..count {
+                    if cancel.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let acc = wcfg.accounts[idx].clone();
+                    if acc.enabled && pids_for_remote(&mounts, &acc.remote).is_empty() {
+                        if let Err(e) =
+                            start_mount(&wcfg, &acc.remote, Some(cancel.as_ref()))
+                        {
+                            if cancel.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            auto_errs.push(format!("'{}': {}", acc.remote, e));
+                        }
+                    }
+                }
+                let final_mounts = list_rclone_mounts();
+                let _ = done_tx.send(WorkerMsg::Done(JobOutcome::Startup {
+                    rclone_path,
+                    sync_errs,
+                    auto_errs,
+                    mounts: final_mounts,
+                }));
+                wake.request_repaint();
+            }
+            Job::Refresh => {
+                let mounts = list_rclone_mounts();
+                let _ = done_tx.send(WorkerMsg::Done(JobOutcome::Refresh { mounts }));
+                wake.request_repaint();
+            }
+            Job::Start { idx, acc, rclone } => {
+                let wcfg = Config {
+                    version: CONFIG_VERSION,
+                    accounts: vec![acc.clone()],
+                    rclone_path: rclone,
+                };
+                let result = start_mount(&wcfg, &acc.remote, Some(cancel.as_ref()));
+                let mounts = list_rclone_mounts();
+                let _ = done_tx.send(WorkerMsg::Done(JobOutcome::Start {
+                    idx,
+                    acc,
+                    result,
+                    mounts,
+                }));
+                wake.request_repaint();
+            }
+            Job::Stop { idx, acc } => {
+                let wcfg = Config {
+                    version: CONFIG_VERSION,
+                    accounts: vec![acc.clone()],
+                    rclone_path: None,
+                };
+                let result = stop_mount(&wcfg, &acc.remote);
+                let mounts = list_rclone_mounts();
+                let _ = done_tx.send(WorkerMsg::Done(JobOutcome::Stop {
+                    idx,
+                    acc,
+                    result,
+                    mounts,
+                }));
+                wake.request_repaint();
+            }
+            Job::Remove { idx, acc } => {
+                let wcfg = Config {
+                    version: CONFIG_VERSION,
+                    accounts: vec![acc.clone()],
+                    rclone_path: None,
+                };
+                let _ = stop_mount(&wcfg, &acc.remote);
+                let task = acc.task_name();
+                let _ = run_hidden("schtasks", &["/Delete", "/TN", &task, "/F"]);
+                let mounts = list_rclone_mounts();
+                let _ = done_tx.send(WorkerMsg::Done(JobOutcome::Remove { idx, acc, mounts }));
+                wake.request_repaint();
+            }
+            Job::Sync { cfg, ctx } => {
+                let errs = sync_tasks(&cfg);
+                let mounts = list_rclone_mounts();
+                let _ = done_tx.send(WorkerMsg::Done(JobOutcome::Sync { ctx, errs, mounts }));
+                wake.request_repaint();
+            }
+            Job::AddPrecheck { form, v, rclone_path } => {
+                let wcfg = Config {
+                    version: CONFIG_VERSION,
+                    accounts: Vec::new(),
+                    rclone_path,
+                };
+                let rclone = wcfg
+                    .rclone_path
+                    .clone()
+                    .filter(|p| Path::new(p).is_file())
+                    .or_else(|| resolve_rclone(&wcfg));
+                let Some(rclone) = rclone else {
+                    let outcome = PrecheckOutcome::Failed(
+                        "rclone.exe not found on PATH or in the usual install folders.".to_string(),
+                    );
+                    let _ = done_tx.send(WorkerMsg::Done(JobOutcome::AddPrecheck {
+                        form,
+                        v,
+                        rclone: None,
+                        outcome,
+                        mounts: Vec::new(),
+                    }));
+                    wake.request_repaint();
+                    continue;
+                };
+                let outcome = run_add_precheck(&rclone, &v);
+                let mounts = list_rclone_mounts();
+                let _ = done_tx.send(WorkerMsg::Done(JobOutcome::AddPrecheck {
+                    form,
+                    v,
+                    rclone: Some(rclone),
+                    outcome,
+                    mounts,
+                }));
+                wake.request_repaint();
+            }
+        }
+    }
+}
+
+fn first_free_letter(cfg: &Config) -> String {
+    let mask = logical_drives_mask();
+    let mut used = [false; 26];
+    for (i, u) in used.iter_mut().enumerate() {
+        if mask & (1u32 << i) != 0 {
+            *u = true;
+        }
+    }
+    for acc in &cfg.accounts {
+        if let Some(b) = acc.drive_letter.bytes().next() {
+            let u = b.to_ascii_uppercase();
+            if u.is_ascii_uppercase() {
+                used[(u - b'A') as usize] = true;
+            }
+        }
+    }
+    (0..26usize)
+        .find(|&i| !used[i])
+        .map(|i| ((b'A' + i as u8) as char).to_string())
+        .unwrap_or_default()
+}
+
+fn pretty_field_name(name: &str) -> String {
+    name.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn required_label(field: &providers::FieldSpec) -> String {
+    field
+        .help
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| pretty_field_name(&field.name))
+}
+
+/// Suggested remote name for a fresh Add form: slug of the catalog entry,
+/// with a numeric suffix when an account already uses that name.
+fn unique_remote_name(cfg: &Config, base: &str) -> String {
+    let taken = |name: &str| {
+        cfg.accounts
+            .iter()
+            .any(|a| a.remote.trim().eq_ignore_ascii_case(name))
+    };
+    if !taken(base) {
+        return base.to_string();
+    }
+    for n in 2..1000u32 {
+        let cand = format!("{}{}", base, n);
+        if !taken(&cand) {
+            return cand;
+        }
+    }
+    format!("{}x", base)
+}
+
+/// Mix `fg` over `bg`; used for subtle tinted chips, pills and badges.
+fn tint(fg: egui::Color32, bg: egui::Color32, alpha: f32) -> egui::Color32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let mix = |f: u8, b: u8| -> u8 {
+        (f as f32 * a + b as f32 * (1.0 - a))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    egui::Color32::from_rgb(mix(fg.r(), bg.r()), mix(fg.g(), bg.g()), mix(fg.b(), bg.b()))
+}
+
+fn clamp_chars(s: &str, max_chars: usize) -> String {
+    let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max_chars {
+        one_line
+    } else {
+        let mut out: String = one_line.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars < 8 {
+        return s.to_string();
+    }
+    let keep = max_chars - 1;
+    let front = keep / 2;
+    let back = keep - front;
+    let mut out: String = chars[..front].iter().collect();
+    out.push('…');
+    out.extend(chars[chars.len() - back..].iter());
+    out
+}
+
+/// Human label for the auth token stored on an account row.
+fn auth_display(auth: &str) -> &'static str {
+    match auth.trim().to_ascii_lowercase().as_str() {
+        "oauth" => "OAuth",
+        "s3" => "S3 key",
+        "password" => "Password",
+        "apikey" => "API key",
+        "special" => "Special",
+        "virtual" => "Virtual",
+        _ => "Other",
+    }
+}
+
+fn auth_color(auth: providers::AuthKind) -> egui::Color32 {
+    match auth {
+        providers::AuthKind::OAuth => UI_ACCENT,
+        providers::AuthKind::S3 => UI_AMBER,
+        providers::AuthKind::Password => UI_GREEN,
+        providers::AuthKind::ApiKey => UI_GREEN,
+        providers::AuthKind::Special => UI_MUTED,
+        providers::AuthKind::Virtual => UI_MUTED,
+    }
+}
+
+/// Small rounded chip label.
+fn chip(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).color(fg).size(11.0))
+        })
+        .response
+}
+
+fn auth_chip(ui: &mut egui::Ui, auth: providers::AuthKind) -> egui::Response {
+    let fg = auth_color(auth);
+    chip(ui, auth.label(), fg, tint(fg, UI_CARD, 0.16))
+}
+
+fn category_chip(ui: &mut egui::Ui, category: providers::Category) -> egui::Response {
+    chip(ui, category.label(), UI_MUTED, UI_CARD_HOVER)
+}
+
+fn primary_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    let (fill, text) = if enabled {
+        (UI_ACCENT, egui::Color32::WHITE)
+    } else {
+        (tint(UI_ACCENT, UI_PANEL, 0.45), UI_MUTED)
+    };
+    let btn = egui::Button::new(egui::RichText::new(label).color(text).strong())
+        .fill(fill)
+        .stroke(egui::Stroke::NONE);
+    ui.add_enabled(enabled, btn)
+}
+
+fn secondary_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    let text = if enabled { UI_TEXT } else { UI_MUTED };
+    let fill = if enabled {
+        UI_CARD_HOVER
+    } else {
+        tint(UI_CARD_HOVER, UI_CARD, 0.5)
+    };
+    let btn = egui::Button::new(egui::RichText::new(label).color(text))
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, UI_BORDER));
+    ui.add_enabled(enabled, btn)
+}
+
+fn danger_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    let text = if enabled {
+        UI_RED
+    } else {
+        tint(UI_RED, UI_CARD, 0.5)
+    };
+    let btn = egui::Button::new(egui::RichText::new(label).color(text).strong())
+        .fill(UI_CARD)
+        .stroke(egui::Stroke::new(1.0, UI_BORDER));
+    ui.add_enabled(enabled, btn)
+}
+
+/// Rounded status pill: tinted fill, colored dot and colored text.
+fn status_pill(ui: &mut egui::Ui, status: &str, color: egui::Color32) {
+    egui::Frame::new()
+        .fill(tint(color, UI_CARD, 0.18))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(9, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 3.5, color);
+                ui.add_space(1.0);
+                ui.label(
+                    egui::RichText::new(status)
+                        .color(color)
+                        .size(12.0)
+                        .strong(),
+                );
+            });
+        });
+}
+
+fn status_banner(ui: &mut egui::Ui, ok: bool, text: &str) {
+    status_banner_chars(ui, ok, text, 96);
+}
+
+fn status_banner_chars(ui: &mut egui::Ui, ok: bool, text: &str, max_chars: usize) {
+    let color = if ok { UI_GREEN } else { UI_RED };
+    let shown = clamp_chars(text, max_chars);
+    egui::Frame::new()
+        .fill(tint(color, UI_PANEL, 0.16))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 3.5, color);
+                ui.add_space(1.0);
+                let resp = ui.label(egui::RichText::new(shown).color(color).size(12.0));
+                if text.chars().count() > max_chars {
+                    let _ = resp.on_hover_text(text);
+                }
+            });
+        });
+}
+
+fn section_card<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    egui::Frame::new()
+        .fill(UI_PANEL)
+        .stroke(egui::Stroke::new(1.0, UI_BORDER))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(title)
+                    .color(UI_TEXT)
+                    .strong()
+                    .size(14.0),
+            );
+            ui.add_space(4.0);
+            add(ui)
+        })
+        .inner
+}
+
+/// Apply the dark palette, rounded widgets and compact spacing once at startup.
+fn apply_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = UI_PANEL;
+    v.window_fill = UI_CARD;
+    v.extreme_bg_color = UI_BG;
+    v.faint_bg_color = UI_PANEL;
+    v.override_text_color = Some(UI_TEXT);
+    v.window_stroke = egui::Stroke::new(1.0, UI_BORDER);
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.menu_corner_radius = egui::CornerRadius::same(8);
+    v.hyperlink_color = UI_ACCENT;
+    v.selection = egui::style::Selection {
+        bg_fill: UI_ACCENT,
+        stroke: egui::Stroke::new(1.0, UI_ACCENT),
+    };
+    v.widgets.noninteractive.bg_fill = UI_CARD;
+    v.widgets.noninteractive.weak_bg_fill = UI_CARD;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, UI_BORDER);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, UI_TEXT);
+    v.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
+    v.widgets.inactive.bg_fill = UI_CARD;
+    v.widgets.inactive.weak_bg_fill = UI_CARD;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, UI_BORDER);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, UI_TEXT);
+    v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    v.widgets.hovered.bg_fill = UI_CARD_HOVER;
+    v.widgets.hovered.weak_bg_fill = UI_CARD_HOVER;
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, UI_BORDER);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.5, UI_TEXT);
+    v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    v.widgets.active.bg_fill = tint(UI_ACCENT, UI_CARD, 0.28);
+    v.widgets.active.weak_bg_fill = tint(UI_ACCENT, UI_CARD, 0.28);
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, UI_ACCENT);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.5, UI_TEXT);
+    v.widgets.active.corner_radius = egui::CornerRadius::same(6);
+    v.widgets.open.bg_fill = UI_CARD_HOVER;
+    v.widgets.open.weak_bg_fill = UI_CARD_HOVER;
+    v.widgets.open.bg_stroke = egui::Stroke::new(1.0, UI_BORDER);
+    v.widgets.open.fg_stroke = egui::Stroke::new(1.0, UI_TEXT);
+    v.widgets.open.corner_radius = egui::CornerRadius::same(6);
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.spacing.interact_size.y = 30.0;
+        style.spacing.window_margin = egui::Margin::same(14);
+        style.spacing.scroll.bar_width = 8.0;
+        style.spacing.scroll.floating = true;
+    });
+}
+
+/// Run a widget closure with red widget borders when the field is invalid.
+fn show_with_invalid<R>(
+    ui: &mut egui::Ui,
+    invalid: bool,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    if invalid {
+        egui::Frame::new()
+            .stroke(egui::Stroke::new(1.0, UI_RED))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(2))
+            .show(ui, |ui| {
+                let red = egui::Stroke::new(1.0, UI_RED);
+                let w = &mut ui.visuals_mut().widgets;
+                w.inactive.bg_stroke = red;
+                w.hovered.bg_stroke = red;
+                w.active.bg_stroke = red;
+                w.open.bg_stroke = red;
+                add(ui)
+            })
+            .inner
+    } else {
+        add(ui)
+    }
+}
+
+fn show_plain_label(ui: &mut egui::Ui, text: &str, required: bool, invalid: bool, tip: &str) {
+    let mut name_resp = None;
+    ui.horizontal(|ui| {
+        let rich = egui::RichText::new(text)
+            .color(if invalid { UI_RED } else { UI_TEXT })
+            .strong()
+            .size(13.0);
+        let resp = ui.label(rich);
+        if required {
+            ui.label(egui::RichText::new("*").color(UI_RED).strong());
+        }
+        name_resp = Some(resp);
+    });
+    if let Some(resp) = name_resp {
+        if !tip.trim().is_empty() {
+            let _ = resp.on_hover_text(tip.trim());
+        }
+    }
+}
+
+/// Label for a dynamic option: prettified name, red `*` when required, muted
+/// first help line below and full help as hover tooltip.
+fn show_field_label(ui: &mut egui::Ui, field: &providers::FieldSpec, invalid: bool) {
+    let name_txt = pretty_field_name(&field.name);
+    let resp = ui
+        .horizontal(|ui| {
+            let resp = ui.label(
+                egui::RichText::new(name_txt)
+                    .color(if invalid { UI_RED } else { UI_TEXT })
+                    .strong()
+                    .size(13.0),
+            );
+            if field.required {
+                ui.label(egui::RichText::new("*").color(UI_RED).strong());
+            }
+            resp
+        })
+        .inner;
+    let tip = field.help.trim();
+    if !tip.is_empty() {
+        let _ = resp.on_hover_text(tip);
+    }
+    if let Some(line) = field
+        .help
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+    {
+        ui.label(
+            egui::RichText::new(clamp_chars(line, 110))
+                .color(UI_MUTED)
+                .size(11.0),
+        );
+    }
+}
+
+/// One dynamic option widget. Edits are written back into `values` only when
+/// the user actually changes the widget, so untouched defaults stay implicit.
+fn show_dynamic_field(
+    ui: &mut egui::Ui,
+    field: &providers::FieldSpec,
+    values: &mut BTreeMap<String, String>,
+    invalid: bool,
+) {
+    let name = field.name.clone();
+    let ty = field.option_type.to_ascii_lowercase();
+    show_with_invalid(ui, invalid, |ui| {
+        if ty == "bool" {
+            let mut b = field.value.eq_ignore_ascii_case("true") || field.value == "1";
+            if ui.checkbox(&mut b, "Enabled").changed() {
+                values.insert(
+                    name.clone(),
+                    if b { "true" } else { "false" }.to_string(),
+                );
+            }
+            return;
+        }
+        let mut val = values
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| field.value.clone());
+        let before = val.clone();
+        let secret = field.is_secret();
+        let combo = !secret
+            && (ty == "enum"
+                || ty.contains('|')
+                || name == "provider"
+                || name == "vendor"
+                || !field.examples.is_empty());
+        if combo {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("add_field_combo", name.as_str()))
+                    .width(240.0)
+                    .selected_text(if val.is_empty() {
+                        "(select or type)".to_string()
+                    } else {
+                        val.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        for ex in &field.examples {
+                            ui.selectable_value(&mut val, ex.value.clone(), ex.value.as_str());
+                        }
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut val)
+                        .desired_width(150.0)
+                        .hint_text("custom value"),
+                );
+            });
+        } else if secret {
+            ui.add(
+                egui::TextEdit::singleline(&mut val)
+                    .password(true)
+                    .desired_width(400.0),
+            );
+        } else {
+            ui.add(egui::TextEdit::singleline(&mut val).desired_width(400.0));
+        }
+        if val != before {
+            values.insert(name, val);
+        }
+    });
+}
+
+fn show_field_row(
+    ui: &mut egui::Ui,
+    field: &providers::FieldSpec,
+    values: &mut BTreeMap<String, String>,
+    invalid_field: Option<&str>,
+) {
+    let invalid = invalid_field == Some(field.name.as_str());
+    ui.vertical(|ui| {
+        show_field_label(ui, field, invalid);
+        if field.from_preset {
+            let shown = if field.is_secret() && !field.value.is_empty() {
+                "••••••".to_string()
+            } else if field.value.trim().is_empty() {
+                "(empty)".to_string()
+            } else {
+                clamp_chars(&field.value, 48)
+            };
+            chip(
+                ui,
+                &format!("{}  · fixed by provider preset", shown),
+                UI_MUTED,
+                UI_CARD_HOVER,
+            );
+        } else {
+            show_dynamic_field(ui, field, values, invalid);
+        }
+    });
+    ui.add_space(2.0);
+}
+
+fn validate_add(cfg: &Config, f: &AddForm) -> Result<ValidAdd, (String, Option<String>)> {
+    let idx = match f.catalog_idx {
+        Some(i) => i,
+        None => return Err(("Choose a provider first.".to_string(), None)),
+    };
+    let catalog = providers::catalog_entries();
+    let entry = catalog
+        .get(idx)
+        .ok_or_else(|| ("Choose a provider first.".to_string(), None))?;
+    let remote = f.remote.trim().to_string();
+    if remote.is_empty() {
+        return Err(("Remote name is required.".to_string(), Some("remote".to_string())));
+    }
+    if !remote
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err((
+            "Remote name may only contain letters, digits, '_' and '-'.".to_string(),
+            Some("remote".to_string()),
+        ));
+    }
+    let letter_raw = f.letter.trim().to_ascii_uppercase();
+    let mut lc = letter_raw.chars();
+    let letter = match (lc.next(), lc.next()) {
+        (Some(c), None) if c.is_ascii_uppercase() => c.to_string(),
+        _ => {
+            return Err((
+                "Drive letter must be a single letter A-Z.".to_string(),
+                Some("letter".to_string()),
+            ))
+        }
+    };
+    let mask = logical_drives_mask();
+    let bit = (letter.as_bytes()[0] - b'A') as u32;
+    if mask & (1u32 << bit) != 0 {
+        return Err((
+            format!(
+                "Drive letter {}: is already in use by Windows or another drive.",
+                letter
+            ),
+            Some("letter".to_string()),
+        ));
+    }
+    if cfg
+        .accounts
+        .iter()
+        .any(|a| a.remote.eq_ignore_ascii_case(&remote))
+    {
+        return Err((
+            format!("Remote '{}' is already managed.", remote),
+            Some("remote".to_string()),
+        ));
+    }
+    if cfg
+        .accounts
+        .iter()
+        .any(|a| a.drive_letter.trim().eq_ignore_ascii_case(&letter))
+    {
+        return Err((
+            format!("Drive letter {}: is already used by another account.", letter),
+            Some("letter".to_string()),
+        ));
+    }
+    let volume = {
+        let v = f.volume.trim();
+        if v.is_empty() {
+            entry.display.to_string()
+        } else {
+            v.to_string()
+        }
+    };
+
+    let meta = providers::backend(entry.backend);
+    let fields = match meta {
+        Some(p) => providers::build_fields(p, entry.presets, &f.values),
+        None => Vec::new(),
+    };
+    // Effective value after catalog presets override the form's entries.
+    let eff_value = |name: &str| -> String {
+        if let Some((_, v)) = entry.presets.iter().rev().find(|(k, _)| *k == name) {
+            return v.trim().to_string();
+        }
+        f.values.get(name).map(|s| s.trim().to_string()).unwrap_or_default()
+    };
+    let provider_gate = eff_value("provider");
+    if entry.backend.eq_ignore_ascii_case("s3") && entry.presets.is_empty() && provider_gate.is_empty() {
+        let label = fields
+            .iter()
+            .find(|x| x.name == "provider")
+            .map(required_label)
+            .unwrap_or_else(|| "Provider".to_string());
+        return Err((format!("Required: {}", label), Some("provider".to_string())));
+    }
+    if provider_gate.eq_ignore_ascii_case("Other") && eff_value("endpoint").is_empty() {
+        let label = fields
+            .iter()
+            .find(|x| x.name == "endpoint")
+            .map(required_label)
+            .unwrap_or_else(|| "Endpoint".to_string());
+        return Err((format!("Required: {}", label), Some("endpoint".to_string())));
+    }
+    for field in &fields {
+        if !field.required {
+            continue;
+        }
+        if field.value.trim().is_empty() {
+            return Err((
+                format!("Required: {}", required_label(field)),
+                Some(field.name.clone()),
+            ));
+        }
+    }
+
+    // Export effective values: presets plus non-empty trimmed user entries.
+    let mut exported: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in entry.presets {
+        if !v.trim().is_empty() {
+            exported.insert((*k).to_string(), v.trim().to_string());
+        }
+    }
+    for (k, v) in &f.values {
+        let k = k.trim();
+        let v = v.trim();
+        if k.is_empty() || v.is_empty() {
+            continue;
+        }
+        exported.insert(k.to_string(), v.to_string());
+    }
+    let values: Vec<(String, String)> = exported.into_iter().collect();
+    let auth = entry.auth.as_str().to_string();
+    Ok(ValidAdd {
+        remote,
+        letter,
+        volume,
+        backend: entry.backend.to_string(),
+        provider_label: entry.display.to_string(),
+        auth,
+        values,
+        form_idx: Some(idx),
+    })
+}
+
+/// Broken out for tests and the worker: build `rclone config create` arguments
+/// in deterministic key order. OAuth creates never pass token/auth endpoints
+/// or interactive config_* answers; other backends pass every non-empty value.
+fn build_create_args(
+    remote: &str,
+    backend: &str,
+    values: &[(String, String)],
+    auth_is_oauth: bool,
+) -> Vec<String> {
+    let mut pairs: BTreeMap<&str, &str> = BTreeMap::new();
+    for (k, v) in values {
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        if auth_is_oauth {
+            let kl = key.to_ascii_lowercase();
+            if matches!(
+                kl.as_str(),
+                "token" | "auth_url" | "token_url" | "client_credentials" | "config_is_local"
+            ) || kl.starts_with("config_")
+            {
+                continue;
+            }
+        }
+        pairs.insert(key, val);
+    }
+    let mut args = vec![
+        "config".to_string(),
+        "create".to_string(),
+        remote.to_string(),
+        backend.to_string(),
+    ];
+    for (k, v) in pairs {
+        args.push(k.to_string());
+        args.push(v.to_string());
+    }
+    args
+}
+
+fn sanitize_line(line: &str) -> String {
+    line.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(200)
+        .collect()
+}
+
+fn last_nonempty_line(text: &str) -> String {
+    text.lines()
+        .rev()
+        .map(sanitize_line)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+}
+
+/// Parse `rclone config dump` JSON just enough to find a remote's type.
+/// Remote names compare case-insensitively; never expose the rest of the dump.
+fn dump_remote_type(dump: &str, remote: &str) -> Result<Option<String>, String> {
+    let val: serde_json::Value = serde_json::from_str(dump.trim())
+        .map_err(|_| "Could not parse rclone config dump.".to_string())?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "Could not parse rclone config dump.".to_string())?;
+    for (name, section) in obj {
+        if name.eq_ignore_ascii_case(remote.trim()) {
+            let ty = section
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            return Ok(Some(ty));
+        }
+    }
+    Ok(None)
+}
+
+/// Connection smoke test: `rclone lsd <remote>: --max-depth 1`. Returns
+/// (ok, last non-empty output line) without logging the output.
+fn probe_remote(rclone: &str, remote: &str) -> (bool, String) {
+    match run_hidden(
+        rclone,
+        &[
+            "lsd",
+            &format!("{}:", remote),
+            "--max-depth",
+            "1",
+            "--ask-password=false",
+        ],
+    ) {
+        Ok(o) if o.status.success() => (true, String::new()),
+        Ok(o) => (false, last_nonempty_line(&output_text(&o))),
+        Err(e) => (false, format!("could not run rclone: {}", e)),
+    }
+}
+
+fn current_task_disabled_err(acc: &Account, rclone: &str) -> Option<String> {
+    ensure_task(acc, rclone)
+        .and_then(|_| set_task_enabled(&acc.task_name(), false))
+        .err()
+}
+
+/// Off-thread precheck/create/diagnose path for Add account.
+fn run_add_precheck(rclone: &str, v: &ValidAdd) -> PrecheckOutcome {
+    let dump_out = match run_hidden(rclone, &["config", "dump", "--ask-password=false"]) {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            let last = last_nonempty_line(&output_text(&o));
+            return PrecheckOutcome::Failed(if last.is_empty() {
+                "Could not read rclone config.".to_string()
+            } else {
+                format!("Could not read rclone config: {}", last)
+            });
+        }
+        Err(e) => return PrecheckOutcome::Failed(format!("Could not run rclone: {}", e)),
+    };
+    let dump_text = String::from_utf8_lossy(&dump_out.stdout);
+    let existing_type = match dump_remote_type(&dump_text, &v.remote) {
+        Ok(t) => t,
+        Err(e) => return PrecheckOutcome::Failed(e),
+    };
+    let is_oauth = v.auth.eq_ignore_ascii_case("oauth");
+
+    if let Some(ty) = existing_type {
+        if !ty.eq_ignore_ascii_case(&v.backend) {
+            let shown = if ty.trim().is_empty() { "(unknown)" } else { ty.trim() };
+            return PrecheckOutcome::Failed(format!(
+                "Remote '{}' already exists with type '{}'; pick the matching provider or another remote name.",
+                v.remote, shown
+            ));
+        }
+        let (ok, last) = probe_remote(rclone, &v.remote);
+        if is_oauth {
+            if ok {
+                let acc = account_from_valid(v);
+                PrecheckOutcome::Authorized {
+                    task_err: current_task_disabled_err(&acc, rclone),
+                }
+            } else {
+                PrecheckOutcome::NeedsReconnect
+            }
+        } else if ok {
+            let acc = account_from_valid(v);
+            PrecheckOutcome::Authorized {
+                task_err: current_task_disabled_err(&acc, rclone),
+            }
+        } else {
+            let detail = if last.is_empty() {
+                "rclone lsd failed".to_string()
+            } else {
+                last
+            };
+            PrecheckOutcome::Failed(format!(
+                "Remote '{}' exists but connection test failed: {}",
+                v.remote, detail
+            ))
+        }
+    } else if is_oauth {
+        let mut args = build_create_args(&v.remote, &v.backend, &v.values, true);
+        args.push("--ask-password=false".to_string());
+        PrecheckOutcome::NeedsCreateOAuth { args }
+    } else {
+        let mut args = build_create_args(&v.remote, &v.backend, &v.values, false);
+        args.push("--ask-password=false".to_string());
+        let create_out = match run_hidden_owned(rclone, &args) {
+            Ok(o) => o,
+            Err(e) => {
+                return PrecheckOutcome::Failed(format!("Could not run rclone config create: {}", e))
+            }
+        };
+        if !create_out.status.success() {
+            let last = last_nonempty_line(&output_text(&create_out));
+            let detail = if last.is_empty() {
+                format!(
+                    "rclone exited with code {}",
+                    create_out
+                        .status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "unknown".to_string())
+                )
+            } else {
+                last
+            };
+            return PrecheckOutcome::Failed(format!("rclone config create failed: {}", detail));
+        }
+        let (ok, last) = probe_remote(rclone, &v.remote);
+        if !ok {
+            let _ = run_hidden(
+                rclone,
+                &["config", "delete", &v.remote, "--ask-password=false"],
+            );
+            let detail = if last.is_empty() {
+                "rclone lsd failed".to_string()
+            } else {
+                last
+            };
+            return PrecheckOutcome::Failed(format!("Connection test failed: {}", detail));
+        }
+        let acc = account_from_valid(v);
+        let task_err = current_task_disabled_err(&acc, rclone);
+        PrecheckOutcome::Created {
+            task_err,
+            note: format!("remote created ({})", v.backend),
+        }
+    }
+}
+
+impl App {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        tray: Option<TrayIcon>,
+        open_id: MenuId,
+        close_id: MenuId,
+        tray_error: Option<String>,
+    ) -> Self {
+        // No process or file scanning here: config load, thread startup and the Startup job only.
+        let cfg = load_config();
+        let ctx = cc.egui_ctx.clone();
+        apply_theme(&ctx);
+
+        let (job_tx, jobs_rx) = std::sync::mpsc::channel::<Job>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<WorkerMsg>();
+        let closing = Arc::new(AtomicBool::new(false));
+        {
+            let wake = ctx.clone();
+            let cancel = closing.clone();
+            std::thread::spawn(move || worker_loop(jobs_rx, done_tx, wake, cancel));
+        }
+
+        let hwnd = Arc::new(AtomicIsize::new(0));
+        let present_requested = Arc::new(AtomicBool::new(false));
+        let oauth_pid = Arc::new(AtomicU32::new(0));
+
+        // Tray/menu callbacks run on tray-icon's own thread. They must not depend on
+        // eframe calling update() (a hidden winit window receives no WM_PAINT).
+        {
+            let ctx = ctx.clone();
+            let hwnd = hwnd.clone();
+            let present_requested = present_requested.clone();
+            let closing = closing.clone();
+            let oauth_pid = oauth_pid.clone();
+            MenuEvent::set_event_handler(Some(Box::new(move |ev: MenuEvent| {
+                if closing.load(Ordering::SeqCst) {
+                    return;
+                }
+                if ev.id == open_id {
+                    tray_present(&ctx, &hwnd, &present_requested);
+                } else if ev.id == close_id {
+                    begin_tray_shutdown(&closing, &oauth_pid, "tray: close");
+                    ctx.request_repaint();
+                }
+            })));
+        }
+        {
+            let ctx = ctx.clone();
+            let hwnd = hwnd.clone();
+            let present_requested = present_requested.clone();
+            let closing = closing.clone();
+            TrayIconEvent::set_event_handler(Some(Box::new(move |ev: TrayIconEvent| {
+                if closing.load(Ordering::SeqCst) {
+                    return;
+                }
+                match ev {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => tray_present(&ctx, &hwnd, &present_requested),
+                    _ => {}
+                }
+            })));
+        }
+
+        let message = match &tray_error {
+            Some(e) => format!("Tray unavailable: {}", e),
+            None => String::new(),
+        };
+        let message_ok = tray_error.is_none();
+        let startup_cfg = cfg.clone();
+        let mut app = App {
+            cfg,
+            presets: load_presets(),
+            mounts: Vec::new(),
+            message,
+            message_ok,
+            add_form: None,
+            oauth: None,
+            tray,
+            job_tx,
+            job_rx: done_rx,
+            busy: None,
+            hwnd,
+            present_requested,
+            closing,
+            closing_hidden: false,
+            oauth_pid,
+            tray_error,
+        };
+        app.enqueue(Job::Startup { cfg: startup_cfg }, "Starting up...".to_string());
+        app
+    }
+
+    fn set_msg(&mut self, ok: bool, text: String) {
+        self.message_ok = ok;
+        self.message = text;
+    }
+
+    fn enqueue(&mut self, job: Job, label: String) {
+        if self.closing.load(Ordering::SeqCst) || self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(label);
+        if self.job_tx.send(job).is_err() {
+            self.busy = None;
+            self.set_msg(false, "Background worker is not running.".to_string());
+        }
+    }
+
+    fn enqueue_sync(&mut self, ctx: SyncCtx) {
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        let job = Job::Sync {
+            cfg: self.cfg.clone(),
+            ctx,
+        };
+        self.busy = Some("Syncing tasks...".to_string());
+        if self.job_tx.send(job).is_err() {
+            self.busy = None;
+        }
+    }
+
+    fn apply_outcome(&mut self, outcome: JobOutcome) {
+        self.busy = None;
+        match outcome {
+            JobOutcome::Startup {
+                rclone_path,
+                sync_errs,
+                auto_errs,
+                mounts,
+            } => {
+                self.cfg.rclone_path = rclone_path;
+                self.mounts = mounts;
+                let (mut ok, mut text) = if sync_errs.is_empty() {
+                    (true, "Ready.".to_string())
+                } else {
+                    (false, format!("Task sync issues: {}", sync_errs.join("; ")))
+                };
+                if !auto_errs.is_empty() {
+                    let auto_text = format!("Auto-start failed: {}", auto_errs.join("; "));
+                    text = if ok {
+                        auto_text
+                    } else {
+                        format!("{} | {}", text, auto_text)
+                    };
+                    ok = false;
+                }
+                if let Some(e) = self.tray_error.take() {
+                    let tray_text = format!("Tray unavailable: {}", e);
+                    text = if ok {
+                        tray_text
+                    } else {
+                        format!("{} | {}", text, tray_text)
+                    };
+                    ok = false;
+                }
+                self.set_msg(ok, text);
+            }
+            JobOutcome::Refresh { mounts } => {
+                self.mounts = mounts;
+                let n = self.cfg.accounts.len();
+                self.set_msg(true, format!("Refreshed status for {} account(s).", n));
+            }
+            JobOutcome::Start {
+                idx,
+                acc,
+                result,
+                mounts,
+            } => {
+                self.mounts = mounts;
+                match result {
+                    Ok(text) => {
+                        if let Some(a) = self.cfg.accounts.get_mut(idx) {
+                            if a.remote == acc.remote {
+                                a.enabled = true;
+                            }
+                        }
+                        let _ = save_config(&self.cfg);
+                        self.set_msg(
+                            true,
+                            format!("'{}' mounted at {}: {}.", acc.remote, acc.drive_letter, text),
+                        );
+                    }
+                    Err(e) => {
+                        self.set_msg(false, format!("Could not mount '{}': {}", acc.remote, e));
+                    }
+                }
+            }
+            JobOutcome::Stop {
+                idx,
+                acc,
+                result,
+                mounts,
+            } => {
+                self.mounts = mounts;
+                match result {
+                    Ok(_) => {
+                        if let Some(a) = self.cfg.accounts.get_mut(idx) {
+                            if a.remote == acc.remote {
+                                a.enabled = false;
+                            }
+                        }
+                        let _ = save_config(&self.cfg);
+                        self.set_msg(
+                            true,
+                            format!("'{}' stopped ({}: is off).", acc.remote, acc.drive_letter),
+                        );
+                    }
+                    Err(e) => {
+                        self.set_msg(false, format!("Could not stop '{}': {}", acc.remote, e));
+                    }
+                }
+            }
+            JobOutcome::Remove { idx, acc, mounts } => {
+                self.mounts = mounts;
+                if idx < self.cfg.accounts.len() && self.cfg.accounts[idx].remote == acc.remote {
+                    self.cfg.accounts.remove(idx);
+                }
+                let _ = save_config(&self.cfg);
+                self.set_msg(
+                    true,
+                    format!("Removed '{}' (the rclone remote itself was kept).", acc.remote),
+                );
+            }
+            JobOutcome::Sync { ctx, errs, mounts } => {
+                self.mounts = mounts;
+                match ctx {
+                    SyncCtx::Added(remote) => {
+                        if errs.is_empty() {
+                            self.set_msg(
+                                true,
+                                format!("Added '{}' (sign-in complete). Turn it on to mount.", remote),
+                            );
+                        } else {
+                            self.set_msg(
+                                false,
+                                format!("Added '{}' but task setup failed: {}", remote, errs.join("; ")),
+                            );
+                        }
+                    }
+                    SyncCtx::Reconnected(remote) => {
+                        if errs.is_empty() {
+                            self.set_msg(true, format!("Reconnected '{}'.", remote));
+                        } else {
+                            self.set_msg(
+                                false,
+                                format!("Reconnected '{}' but task sync failed: {}", remote, errs.join("; ")),
+                            );
+                        }
+                    }
+                }
+            }
+            JobOutcome::AddPrecheck {
+                form,
+                v,
+                rclone,
+                outcome,
+                mounts,
+            } => {
+                self.mounts = mounts;
+                match outcome {
+                    PrecheckOutcome::Failed(e) => {
+                        let mut f = form;
+                        f.step = AddStep::Configure;
+                        f.catalog_idx = v.form_idx.or(f.catalog_idx);
+                        f.error = e;
+                        f.invalid_field = None;
+                        self.add_form = Some(f);
+                    }
+                    PrecheckOutcome::Authorized { task_err } => {
+                        if let Some(rclone) = rclone {
+                            if self.cfg.rclone_path.as_deref() != Some(rclone.as_str()) {
+                                self.cfg.rclone_path = Some(rclone);
+                            }
+                        }
+                        self.cfg.accounts.push(account_from_valid(&v));
+                        let _ = save_config(&self.cfg);
+                        match task_err {
+                            None => self.set_msg(
+                                true,
+                                format!(
+                                    "Added '{}' at {}: ({}; rclone remote '{}:' was already configured).",
+                                    v.remote, v.letter, v.provider_label, v.remote
+                                ),
+                            ),
+                            Some(e) => self.set_msg(
+                                false,
+                                format!(
+                                    "Added '{}' at {}:, but task setup failed: {}",
+                                    v.remote, v.letter, e
+                                ),
+                            ),
+                        }
+                    }
+                    PrecheckOutcome::Created { task_err, note } => {
+                        if let Some(rclone) = rclone {
+                            if self.cfg.rclone_path.as_deref() != Some(rclone.as_str()) {
+                                self.cfg.rclone_path = Some(rclone);
+                            }
+                        }
+                        self.cfg.accounts.push(account_from_valid(&v));
+                        let _ = save_config(&self.cfg);
+                        match task_err {
+                            None => self.set_msg(
+                                true,
+                                format!(
+                                    "Added '{}' at {}: ({}; {}).",
+                                    v.remote, v.letter, v.provider_label, note
+                                ),
+                            ),
+                            Some(e) => self.set_msg(
+                                false,
+                                format!(
+                                    "Added '{}' at {}:, but task setup failed: {}",
+                                    v.remote, v.letter, e
+                                ),
+                            ),
+                        }
+                    }
+                    PrecheckOutcome::NeedsCreateOAuth { args } => {
+                        let Some(rclone) = rclone else {
+                            self.set_msg(
+                                false,
+                                "rclone.exe not found on PATH or in the usual install folders."
+                                    .to_string(),
+                            );
+                            return;
+                        };
+                        if self.cfg.rclone_path.as_deref() != Some(rclone.as_str()) {
+                            self.cfg.rclone_path = Some(rclone.clone());
+                            let _ = save_config(&self.cfg);
+                        }
+                        let label = v.provider_label.clone();
+                        let kind = FlowKind::AddConnect {
+                            letter: v.letter.clone(),
+                            volume: v.volume.clone(),
+                            backend: v.backend.clone(),
+                            provider_label: label.clone(),
+                            auth: v.auth.clone(),
+                        };
+                        let waiting = format!(
+                            "Waiting for {} sign-in for '{}'...",
+                            label, v.remote
+                        );
+                        self.begin_oauth(
+                            &rclone,
+                            &v.remote,
+                            label,
+                            args,
+                            kind,
+                            waiting,
+                            Some(form),
+                        );
+                    }
+                    PrecheckOutcome::NeedsReconnect => {
+                        let Some(rclone) = rclone else {
+                            self.set_msg(
+                                false,
+                                "rclone.exe not found on PATH or in the usual install folders."
+                                    .to_string(),
+                            );
+                            return;
+                        };
+                        if self.cfg.rclone_path.as_deref() != Some(rclone.as_str()) {
+                            self.cfg.rclone_path = Some(rclone.clone());
+                            let _ = save_config(&self.cfg);
+                        }
+                        let args: Vec<String> = vec![
+                            "config".into(),
+                            "reconnect".into(),
+                            format!("{}:", v.remote),
+                            "--ask-password=false".into(),
+                        ];
+                        let label = v.provider_label.clone();
+                        let kind = FlowKind::AddConnect {
+                            letter: v.letter.clone(),
+                            volume: v.volume.clone(),
+                            backend: v.backend.clone(),
+                            provider_label: label.clone(),
+                            auth: v.auth.clone(),
+                        };
+                        let waiting = format!(
+                            "Remote '{}' exists but is not signed in - waiting for {} sign-in...",
+                            v.remote, label
+                        );
+                        self.begin_oauth(
+                            &rclone,
+                            &v.remote,
+                            label,
+                            args,
+                            kind,
+                            waiting,
+                            Some(form),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn begin_oauth(
+        &mut self,
+        rclone: &str,
+        remote: &str,
+        provider_label: String,
+        args: Vec<String>,
+        kind: FlowKind,
+        waiting_msg: String,
+        form_on_err: Option<AddForm>,
+    ) {
+        let log_name = format!("oauth_{}.log", remote);
+        let log_path = base_dir().join(&log_name);
+        match spawn_oauth(rclone, &args, &log_path) {
+            Ok((child, stdin)) => {
+                self.oauth_pid.store(child.id(), Ordering::SeqCst);
+                self.oauth = Some(OAuthFlow {
+                    kind,
+                    remote: remote.to_string(),
+                    provider_label,
+                    child,
+                    stdin: Some(stdin),
+                    log_path,
+                    log_name,
+                    note: String::new(),
+                });
+                self.set_msg(true, waiting_msg);
+            }
+            Err(e) => match form_on_err {
+                Some(mut f) => {
+                    f.step = AddStep::Configure;
+                    f.error = format!("Could not start rclone: {}", e);
+                    self.add_form = Some(f);
+                }
+                None => self.set_msg(false, format!("Could not start rclone: {}", e)),
+            },
+        }
+    }
+
+    fn gui_status(&self, acc: &Account) -> (String, egui::Color32) {
+        if let Some(pid) = pid_for_remote(&self.mounts, &acc.remote) {
+            (format!("Running · PID {}", pid), UI_GREEN)
+        } else if acc.enabled {
+            ("Stopped".to_string(), UI_AMBER)
+        } else {
+            ("Off".to_string(), UI_MUTED)
+        }
+    }
+
+    fn open_add_form(&mut self) {
+        if self.oauth.is_some() {
+            return;
+        }
+        let letter = first_free_letter(&self.cfg);
+        self.add_form = Some(AddForm {
+            step: AddStep::PickProvider,
+            search: String::new(),
+            category: "All".to_string(),
+            catalog_idx: None,
+            remote: String::new(),
+            letter,
+            volume: String::new(),
+            remote_edited: false,
+            values: BTreeMap::new(),
+            preset_name: String::new(),
+            error: String::new(),
+            invalid_field: None,
+        });
+    }
+
+    fn show_add_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        let mut save_preset = false;
+        let mut delete_preset = false;
+        let mut back = false;
+        let mut pick: Option<usize> = None;
+        let busy = self.busy.is_some();
+        let catalog = providers::catalog_entries();
+        let presets_all: Vec<OAuthPreset> = self.presets.clone();
+        let Some(form) = self.add_form.as_mut() else {
+            return;
+        };
+        let entry = form.catalog_idx.and_then(|i| catalog.get(i)).copied();
+        let backend_name = entry.map(|e| e.backend).unwrap_or("");
+        let is_oauth = entry
+            .map(|e| e.auth == providers::AuthKind::OAuth)
+            .unwrap_or(false);
+        let fields: Vec<providers::FieldSpec> = match (entry, providers::backend(backend_name)) {
+            (Some(e), Some(meta)) => providers::build_fields(meta, e.presets, &form.values),
+            _ => Vec::new(),
+        };
+        let backend_presets: Vec<OAuthPreset> = presets_all
+            .iter()
+            .filter(|p| p.backend.trim().eq_ignore_ascii_case(backend_name))
+            .cloned()
+            .collect();
+        let title = match form.step {
+            AddStep::PickProvider => "Add account — choose provider".to_string(),
+            AddStep::Configure => match entry {
+                Some(e) => format!("Add {} account", e.display),
+                None => "Add account".to_string(),
+            },
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .default_size([720.0, 600.0])
+            .min_width(700.0)
+            .max_width(720.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(688.0);
+                match form.step {
+                    AddStep::PickProvider => {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.search)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Search providers (e.g. S3, Dropbox, SFTP)"),
+                        );
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for chip_lbl in providers::CATEGORY_CHIPS {
+                                let selected = form.category == *chip_lbl;
+                                let btn = if selected {
+                                    egui::Button::new(
+                                        egui::RichText::new(*chip_lbl)
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(UI_ACCENT)
+                                    .stroke(egui::Stroke::NONE)
+                                } else {
+                                    egui::Button::new(
+                                        egui::RichText::new(*chip_lbl).color(UI_TEXT),
+                                    )
+                                    .fill(UI_CARD_HOVER)
+                                    .stroke(egui::Stroke::new(1.0, UI_BORDER))
+                                };
+                                if ui.add(btn).clicked() {
+                                    form.category = (*chip_lbl).to_string();
+                                }
+                            }
+                        });
+                        let shown = catalog
+                            .iter()
+                            .filter(|e| {
+                                providers::matches_filter(e, &form.search, &form.category)
+                            })
+                            .count();
+                        let count_text = if shown == catalog.len() {
+                            format!("{} providers", catalog.len())
+                        } else {
+                            format!("{} of {} providers", shown, catalog.len())
+                        };
+                        ui.label(egui::RichText::new(count_text).color(UI_MUTED).size(11.5));
+                        egui::ScrollArea::vertical()
+                            .id_salt("provider_picker")
+                            .max_height(430.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (idx, e) in catalog.iter().enumerate() {
+                                    if !providers::matches_filter(e, &form.search, &form.category)
+                                    {
+                                        continue;
+                                    }
+                                    let selected = form.catalog_idx == Some(idx);
+                                    let has_note = !e.note.trim().is_empty();
+                                    let row_h = if has_note { 58.0 } else { 38.0 };
+                                    let width = ui.available_width();
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(width, row_h),
+                                        egui::Sense::click(),
+                                    );
+                                    let resp =
+                                        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let fill = if selected {
+                                        tint(UI_ACCENT, UI_CARD, 0.16)
+                                    } else if resp.hovered() {
+                                        UI_CARD_HOVER
+                                    } else {
+                                        UI_CARD
+                                    };
+                                    let stroke = if selected {
+                                        egui::Stroke::new(1.0, UI_ACCENT)
+                                    } else if resp.hovered() {
+                                        egui::Stroke::new(1.0, UI_MUTED)
+                                    } else {
+                                        egui::Stroke::new(1.0, UI_BORDER)
+                                    };
+                                    ui.painter().rect(
+                                        rect,
+                                        egui::CornerRadius::same(8),
+                                        fill,
+                                        stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let mut child = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(rect.shrink2(egui::vec2(10.0, 6.0)))
+                                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                                    );
+                                    child.spacing_mut().item_spacing.y = 2.0;
+                                    child.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(e.display)
+                                                .color(UI_TEXT)
+                                                .strong()
+                                                .size(14.5),
+                                        );
+                                        auth_chip(ui, e.auth);
+                                        if e.category == providers::Category::Extra {
+                                            chip(
+                                                ui,
+                                                "Extra",
+                                                UI_AMBER,
+                                                tint(UI_AMBER, UI_CARD, 0.16),
+                                            );
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(e.category.label())
+                                                .color(UI_MUTED)
+                                                .size(11.0),
+                                        );
+                                    });
+                                    if has_note {
+                                        child.label(
+                                            egui::RichText::new(clamp_chars(e.note, 104))
+                                                .color(UI_MUTED)
+                                                .size(11.5),
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        pick = Some(idx);
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                            });
+                        if !form.error.is_empty() {
+                            ui.add_space(4.0);
+                            status_banner(ui, false, form.error.as_str());
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if secondary_button(ui, true, "Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    }
+                    AddStep::Configure => {
+                        let Some(e) = entry else {
+                            form.step = AddStep::PickProvider;
+                            return;
+                        };
+                        ui.horizontal(|ui| {
+                            if secondary_button(ui, true, "← Providers").clicked() {
+                                back = true;
+                            }
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(e.display)
+                                    .color(UI_TEXT)
+                                    .strong()
+                                    .size(20.0),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            auth_chip(ui, e.auth);
+                            category_chip(ui, e.category);
+                            chip(
+                                ui,
+                                &format!("backend: {}", e.backend),
+                                UI_MUTED,
+                                UI_CARD_HOVER,
+                            );
+                            if !e.hint_url.is_empty() {
+                                ui.hyperlink_to(
+                                    egui::RichText::new("Setup page").color(UI_ACCENT).size(12.0),
+                                    e.hint_url,
+                                );
+                            }
+                        });
+                        if !e.note.is_empty() {
+                            ui.label(egui::RichText::new(e.note).color(UI_MUTED).size(11.5));
+                        }
+                        ui.add_space(4.0);
+                        let invalid_field = form.invalid_field.clone();
+                        let invalid = invalid_field.as_deref();
+                        egui::ScrollArea::vertical()
+                            .id_salt("add_fields_scroll")
+                            .max_height(380.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                section_card(ui, "Mount", |ui| {
+                                    let remote_bad = invalid == Some("remote");
+                                    show_plain_label(
+                                        ui,
+                                        "Remote name",
+                                        true,
+                                        remote_bad,
+                                        "rclone remote name: letters, digits, '_' and '-'.",
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("Letters, digits, '_' and '-'.")
+                                            .color(UI_MUTED)
+                                            .size(11.0),
+                                    );
+                                    show_with_invalid(ui, remote_bad, |ui| {
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut form.remote)
+                                                .desired_width(400.0),
+                                        );
+                                        if resp.changed() {
+                                            form.remote_edited = true;
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                    let letter_bad = invalid == Some("letter");
+                                    show_plain_label(
+                                        ui,
+                                        "Drive letter",
+                                        true,
+                                        letter_bad,
+                                        "Single Windows drive letter, e.g. G.",
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("Single letter A–Z.")
+                                            .color(UI_MUTED)
+                                            .size(11.0),
+                                    );
+                                    show_with_invalid(ui, letter_bad, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut form.letter)
+                                                .desired_width(52.0)
+                                                .char_limit(2),
+                                        );
+                                    });
+                                    ui.add_space(2.0);
+                                    show_plain_label(ui, "Volume name", false, false, "");
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Shown in File Explorer; defaults to the provider name.",
+                                        )
+                                        .color(UI_MUTED)
+                                        .size(11.0),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut form.volume)
+                                            .desired_width(400.0),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                section_card(
+                                    ui,
+                                    if is_oauth { "Sign in" } else { "Connection" },
+                                    |ui| {
+                                        let normal: Vec<&providers::FieldSpec> =
+                                            fields.iter().filter(|f| !f.advanced).collect();
+                                        let advanced: Vec<&providers::FieldSpec> =
+                                            fields.iter().filter(|f| f.advanced).collect();
+                                        if normal.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "No extra connection options for this provider.",
+                                                )
+                                                .color(UI_MUTED)
+                                                .size(11.5),
+                                            );
+                                        }
+                                        for field in &normal {
+                                            show_field_row(
+                                                ui,
+                                                field,
+                                                &mut form.values,
+                                                invalid,
+                                            );
+                                        }
+                                        if !is_oauth && !advanced.is_empty() {
+                                            egui::CollapsingHeader::new(format!(
+                                                "Advanced options ({})",
+                                                advanced.len()
+                                            ))
+                                            .id_salt("add_advanced_fields")
+                                            .show(ui, |ui| {
+                                                for field in &advanced {
+                                                    show_field_row(
+                                                        ui,
+                                                        field,
+                                                        &mut form.values,
+                                                        invalid,
+                                                    );
+                                                }
+                                            });
+                                        }
+                                    },
+                                );
+                                if is_oauth {
+                                    ui.add_space(8.0);
+                                    section_card(
+                                        ui,
+                                        &format!("{} OAuth client preset", e.display),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Saved preset")
+                                                        .color(UI_TEXT)
+                                                        .size(12.5),
+                                                );
+                                                let selected_name = {
+                                                    let t = form.preset_name.trim();
+                                                    if t.is_empty() {
+                                                        "None".to_string()
+                                                    } else {
+                                                        t.to_string()
+                                                    }
+                                                };
+                                                egui::ComboBox::from_id_salt("add_oauth_preset")
+                                                    .width(220.0)
+                                                    .selected_text(selected_name)
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(
+                                                            &mut form.preset_name,
+                                                            String::new(),
+                                                            "None",
+                                                        );
+                                                        for p in &backend_presets {
+                                                            let chosen = ui
+                                                                .selectable_value(
+                                                                    &mut form.preset_name,
+                                                                    p.name.clone(),
+                                                                    p.name.as_str(),
+                                                                )
+                                                                .clicked();
+                                                            if chosen {
+                                                                form.values.insert(
+                                                                    "client_id".to_string(),
+                                                                    p.client_id.clone(),
+                                                                );
+                                                                form.values.insert(
+                                                                    "client_secret".to_string(),
+                                                                    p.client_secret.clone(),
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                            });
+                                            ui.add_space(2.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Preset name")
+                                                        .color(UI_TEXT)
+                                                        .size(12.5),
+                                                );
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut form.preset_name,
+                                                    )
+                                                    .char_limit(64)
+                                                    .desired_width(220.0),
+                                                );
+                                            });
+                                            let client_id = form
+                                                .values
+                                                .get("client_id")
+                                                .map(|s| s.trim().to_string())
+                                                .unwrap_or_default();
+                                            let can_save = !busy
+                                                && !form.preset_name.trim().is_empty()
+                                                && !client_id.is_empty();
+                                            let can_delete = !busy
+                                                && find_preset(
+                                                    &presets_all,
+                                                    backend_name,
+                                                    &form.preset_name,
+                                                )
+                                                .is_some();
+                                            ui.horizontal(|ui| {
+                                                if secondary_button(ui, can_save, "Save preset")
+                                                    .clicked()
+                                                {
+                                                    save_preset = true;
+                                                }
+                                                if danger_button(ui, can_delete, "Delete preset")
+                                                    .clicked()
+                                                {
+                                                    delete_preset = true;
+                                                }
+                                            });
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "If Client ID/secret are empty, rclone's built-in defaults are used.",
+                                                )
+                                                .color(UI_MUTED)
+                                                .size(11.0),
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                        if !form.error.is_empty() {
+                            ui.add_space(4.0);
+                            status_banner(ui, false, form.error.as_str());
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, !busy, "Add account").clicked() {
+                                submit = true;
+                            }
+                            if secondary_button(ui, true, "Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    }
+                }
+            });
+        if let Some(idx) = pick {
+            let e = catalog[idx];
+            let suggested = unique_remote_name(&self.cfg, &providers::entry_slug(&e));
+            if let Some(form) = self.add_form.as_mut() {
+                form.catalog_idx = Some(idx);
+                form.step = AddStep::Configure;
+                form.remote = suggested;
+                form.volume = e.display.to_string();
+                form.remote_edited = false;
+                form.values = e
+                    .presets
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect();
+                form.preset_name.clear();
+                form.error.clear();
+                form.invalid_field = None;
+            }
+        }
+        if back {
+            if let Some(form) = self.add_form.as_mut() {
+                form.step = AddStep::PickProvider;
+                form.error.clear();
+                form.invalid_field = None;
+            }
+        }
+        if cancel || !open {
+            self.add_form = None;
+            return;
+        }
+        if save_preset && !busy {
+            self.save_preset_from_form();
+        }
+        if delete_preset && !busy {
+            self.delete_preset_from_form();
+        }
+        if submit && !busy {
+            if let Some(form) = self.add_form.take() {
+                self.submit_add_form(form);
+            }
+        }
+    }
+
+    // Persist the current form's credentials under the typed preset name.
+    // Never submits the account; never logs or echoes credentials.
+    fn save_preset_from_form(&mut self) {
+        let backend = match self
+            .add_form
+            .as_ref()
+            .and_then(|f| f.catalog_idx)
+            .and_then(|i| providers::catalog_entries().get(i))
+        {
+            Some(e) => e.backend.to_string(),
+            None => return,
+        };
+        let Some(form) = self.add_form.as_mut() else {
+            return;
+        };
+        let name = form.preset_name.trim().to_string();
+        let client_id = form.values.get("client_id").cloned().unwrap_or_default();
+        let client_secret = form.values.get("client_secret").cloned().unwrap_or_default();
+        let mut next = self.presets.clone();
+        match upsert_preset(&mut next, &backend, &name, &client_id, &client_secret) {
+            Ok(()) => {}
+            Err(e) => {
+                form.error = e;
+                return;
+            }
+        }
+        match save_presets(&next) {
+            Ok(()) => {
+                self.presets = next;
+                form.error.clear();
+                self.set_msg(true, format!("Preset '{}' saved.", name));
+            }
+            Err(e) => {
+                form.error = format!("Could not save preset: {}", e);
+            }
+        }
+    }
+
+    fn delete_preset_from_form(&mut self) {
+        let backend = match self
+            .add_form
+            .as_ref()
+            .and_then(|f| f.catalog_idx)
+            .and_then(|i| providers::catalog_entries().get(i))
+        {
+            Some(e) => e.backend.to_string(),
+            None => return,
+        };
+        let Some(form) = self.add_form.as_mut() else {
+            return;
+        };
+        let name = form.preset_name.trim().to_string();
+        let mut next = self.presets.clone();
+        if !remove_preset(&mut next, &backend, &name) {
+            form.error = format!("No preset named '{}'.", name);
+            return;
+        }
+        match save_presets(&next) {
+            Ok(()) => {
+                self.presets = next;
+                form.error.clear();
+                self.set_msg(true, format!("Preset '{}' deleted.", name));
+            }
+            Err(e) => {
+                form.error = format!("Could not delete preset: {}", e);
+            }
+        }
+    }
+
+    fn submit_add_form(&mut self, form: AddForm) {
+        if self.busy.is_some() {
+            self.add_form = Some(form);
+            return;
+        }
+        let v = match validate_add(&self.cfg, &form) {
+            Ok(v) => v,
+            Err((msg, field)) => {
+                let mut f = form;
+                f.step = AddStep::Configure;
+                f.error = msg;
+                f.invalid_field = field;
+                self.add_form = Some(f);
+                return;
+            }
+        };
+        // Remote precheck/create runs on the worker thread.
+        let rclone_path = self.cfg.rclone_path.clone();
+        let label = format!("Checking '{}'...", v.remote);
+        self.enqueue(
+            Job::AddPrecheck {
+                form,
+                v,
+                rclone_path,
+            },
+            label,
+        );
+    }
+
+    fn start_reconnect(&mut self, idx: usize) {
+        if self.oauth.is_some() || idx >= self.cfg.accounts.len() {
+            return;
+        }
+        let acc = self.cfg.accounts[idx].clone();
+        if !acc.auth.eq_ignore_ascii_case("oauth") {
+            return;
+        }
+        // rclone_path is populated by the Startup job; do not resolve processes on the UI thread.
+        let rclone = match self
+            .cfg
+            .rclone_path
+            .clone()
+            .filter(|p| Path::new(p).is_file())
+        {
+            Some(p) => p,
+            None => {
+                self.set_msg(false, "rclone.exe not found on PATH or in the usual install folders.".to_string());
+                return;
+            }
+        };
+        let args: Vec<String> = vec![
+            "config".into(),
+            "reconnect".into(),
+            format!("{}:", acc.remote),
+            "--ask-password=false".into(),
+        ];
+        let log_name = format!("oauth_{}.log", acc.remote);
+        let log_path = base_dir().join(&log_name);
+        match spawn_oauth(&rclone, &args, &log_path) {
+            Ok((child, stdin)) => {
+                self.oauth_pid.store(child.id(), Ordering::SeqCst);
+                self.oauth = Some(OAuthFlow {
+                    kind: FlowKind::Reconnect,
+                    remote: acc.remote.clone(),
+                    provider_label: acc.provider_label.clone(),
+                    child,
+                    stdin: Some(stdin),
+                    log_path,
+                    log_name,
+                    note: String::new(),
+                });
+                self.set_msg(
+                    true,
+                    format!(
+                        "Waiting for {} sign-in for '{}'...",
+                        acc.provider_label, acc.remote
+                    ),
+                );
+            }
+            Err(e) => {
+                self.set_msg(false, format!("Could not start rclone reconnect: {}", e));
+            }
+        }
+    }
+
+    fn poll_oauth(&mut self, ctx: &egui::Context) {
+        enum Done {
+            Finished(std::process::ExitStatus),
+            Failed(String),
+        }
+        let mut done: Option<Done> = None;
+        if let Some(flow) = self.oauth.as_mut() {
+            match flow.child.try_wait() {
+                Ok(Some(status)) => done = Some(Done::Finished(status)),
+                Ok(None) => {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+                Err(e) => done = Some(Done::Failed(e.to_string())),
+            }
+        }
+        match done {
+            None => {}
+            Some(Done::Failed(e)) => {
+                if let Some(mut flow) = self.oauth.take() {
+                    self.oauth_pid.store(0, Ordering::SeqCst);
+                    drop(flow.stdin.take());
+                    let _ = flow.child.kill();
+                    let _ = flow.child.wait();
+                    self.set_msg(false, format!("Sign-in failed for '{}': {}", flow.remote, e));
+                }
+            }
+            Some(Done::Finished(status)) => {
+                let Some(mut flow) = self.oauth.take() else {
+                    return;
+                };
+                self.oauth_pid.store(0, Ordering::SeqCst);
+                drop(flow.stdin.take());
+                let remote = flow.remote.clone();
+                let log_name = flow.log_name.clone();
+                let log_path = flow.log_path.clone();
+                if status.success() {
+                    match flow.kind {
+                        FlowKind::AddConnect {
+                            letter,
+                            volume,
+                            backend,
+                            provider_label,
+                            auth,
+                        } => {
+                            self.cfg.accounts.push(Account {
+                                backend,
+                                provider_label,
+                                auth,
+                                remote: remote.clone(),
+                                drive_letter: letter,
+                                volume_name: volume,
+                                enabled: false,
+                                task_name: String::new(),
+                            });
+                            let _ = save_config(&self.cfg);
+                            self.set_msg(true, format!("Signed in '{}'; setting up task...", remote));
+                            self.enqueue_sync(SyncCtx::Added(remote.clone()));
+                        }
+                        FlowKind::Reconnect => {
+                            self.set_msg(true, format!("Reconnected '{}'; syncing task...", remote));
+                            self.enqueue_sync(SyncCtx::Reconnected(remote.clone()));
+                        }
+                    }
+                } else {
+                    let code = status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let last = last_log_line(&log_path);
+                    let msg = if last.is_empty() {
+                        format!(
+                            "Sign-in failed for '{}' (rclone exited with code {}). See {} for details.",
+                            remote, code, log_name
+                        )
+                    } else {
+                        format!(
+                            "Sign-in failed for '{}' (rclone exited with code {}): {}. See {} for details.",
+                            remote, code, last, log_name
+                        )
+                    };
+                    self.set_msg(false, msg);
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn show_oauth_window(&mut self, ctx: &egui::Context) {
+        let mut open_url = false;
+        let mut cancel = false;
+        {
+            let Some(flow) = self.oauth.as_mut() else {
+                return;
+            };
+            egui::Window::new(format!("Sign in to {}", flow.provider_label))
+                .collapsible(false)
+                .resizable(false)
+                .default_width(420.0)
+                .min_width(400.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_width(392.0);
+                    section_card(ui, "Browser sign-in", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Waiting for {} sign-in for '{}'...",
+                                    flow.provider_label, flow.remote
+                                ))
+                                .color(UI_TEXT)
+                                .strong()
+                                .size(13.5),
+                            );
+                        });
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "A browser page should open to finish sign-in. If it does not, use the button below.",
+                            )
+                            .color(UI_MUTED)
+                            .size(11.5),
+                        );
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format!("Details are logged to {}", flow.log_name))
+                            .color(UI_MUTED)
+                            .monospace()
+                            .size(11.5),
+                    );
+                    if !flow.note.is_empty() {
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(tint(UI_AMBER, UI_CARD, 0.16))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(8.0, 8.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(rect.center(), 3.5, UI_AMBER);
+                                    ui.add_space(1.0);
+                                    ui.label(
+                                        egui::RichText::new(flow.note.as_str())
+                                            .color(UI_AMBER)
+                                            .size(12.0),
+                                    );
+                                });
+                            });
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, true, "Open sign-in page").clicked() {
+                            open_url = true;
+                        }
+                        if secondary_button(ui, true, "Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if open_url {
+                let url = fs::read_to_string(&flow.log_path)
+                    .ok()
+                    .and_then(|t| first_signin_url(&t));
+                match url {
+                    Some(u) => {
+                        if shell_open(&u) {
+                            flow.note.clear();
+                        } else {
+                            flow.note = "Could not launch the browser for the sign-in URL.".to_string();
+                        }
+                    }
+                    None => {
+                        flow.note =
+                            "No sign-in URL in the log yet. Wait a moment and try again.".to_string();
+                    }
+                }
+            }
+        }
+        if cancel {
+            if let Some(mut flow) = self.oauth.take() {
+                self.oauth_pid.store(0, Ordering::SeqCst);
+                drop(flow.stdin.take());
+                let _ = flow.child.kill();
+                let _ = flow.child.wait();
+                self.set_msg(false, format!("Sign-in cancelled for '{}'.", flow.remote));
+            }
+        }
+    }
+
+    fn apply_row_action(&mut self, idx: usize, action: RowAction) {
+        if self.closing.load(Ordering::SeqCst)
+            || self.busy.is_some()
+            || idx >= self.cfg.accounts.len()
+        {
+            return;
+        }
+        match action {
+            RowAction::Toggle(on) => {
+                if self.oauth.is_some() {
+                    return;
+                }
+                let acc = self.cfg.accounts[idx].clone();
+                let label = if on {
+                    format!("Starting '{}'...", acc.remote)
+                } else {
+                    format!("Stopping '{}'...", acc.remote)
+                };
+                let job = if on {
+                    Job::Start {
+                        idx,
+                        acc,
+                        rclone: self.cfg.rclone_path.clone(),
+                    }
+                } else {
+                    Job::Stop { idx, acc }
+                };
+                self.enqueue(job, label);
+            }
+            RowAction::Open => {
+                let acc = self.cfg.accounts[idx].clone();
+                let target = format!("{}:\\", acc.drive_letter);
+                if !shell_open(&target) {
+                    self.set_msg(false, format!("Could not open {}.", target));
+                }
+            }
+            RowAction::Reconnect => {
+                if self
+                    .cfg
+                    .accounts
+                    .get(idx)
+                    .map(|a| a.auth.eq_ignore_ascii_case("oauth"))
+                    .unwrap_or(false)
+                {
+                    self.start_reconnect(idx);
+                }
+            }
+            RowAction::Remove => {
+                let acc = self.cfg.accounts[idx].clone();
+                let label = format!("Removing '{}'...", acc.remote);
+                self.enqueue(Job::Remove { idx, acc }, label);
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Ok(handle) = frame.window_handle() {
+            if let RawWindowHandle::Win32(win) = handle.as_raw() {
+                self.hwnd.store(win.hwnd.get(), Ordering::SeqCst);
+            }
+        }
+
+        if self.closing.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.closing_hidden {
+                self.closing_hidden = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            return;
+        }
+
+        if self.present_requested.swap(false, Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.tray.is_some() {
+                // Window X: hide to the notification area; mounts keep running.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                // No tray to restore from: closing the window performs full shutdown.
+                begin_tray_shutdown(&self.closing, &self.oauth_pid, "window: close");
+                self.closing_hidden = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                return;
+            }
+        }
+
+        while let Ok(msg) = self.job_rx.try_recv() {
+            match msg {
+                WorkerMsg::Mounts(mounts) => self.mounts = mounts,
+                WorkerMsg::Done(outcome) => self.apply_outcome(outcome),
+            }
+        }
+
+        self.poll_oauth(ctx);
+
+        if self.busy.is_some() {
+            // Keep the spinner animating while the worker is busy.
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        let busy = self.busy.is_some();
+        let mut do_refresh = false;
+        let top_frame = egui::Frame::new()
+            .fill(UI_PANEL)
+            .inner_margin(egui::Margin::symmetric(14, 10));
+        egui::TopBottomPanel::top("top_panel")
+            .frame(top_frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (badge_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        badge_rect,
+                        egui::CornerRadius::same(8),
+                        UI_ACCENT,
+                    );
+                    ui.painter().text(
+                        badge_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "M",
+                        egui::FontId::proportional(17.0),
+                        egui::Color32::WHITE,
+                    );
+                    ui.add_space(2.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            egui::RichText::new("MountStorage")
+                                .color(UI_TEXT)
+                                .strong()
+                                .size(19.0),
+                        );
+                        ui.label(
+                            egui::RichText::new("rclone mount manager")
+                                .color(UI_MUTED)
+                                .size(11.5),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(ui, !busy, "Refresh").clicked() {
+                            do_refresh = true;
+                        }
+                        if let Some(label) = self.busy.as_deref() {
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(label).color(UI_MUTED).size(12.0));
+                            ui.spinner();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let full_path = self
+                        .cfg
+                        .rclone_path
+                        .clone()
+                        .unwrap_or_else(|| "not found".to_string());
+                    let shown = truncate_middle(&full_path, 48);
+                    let path_resp = ui.label(
+                        egui::RichText::new(format!("rclone: {}", shown))
+                            .color(UI_MUTED)
+                            .monospace()
+                            .size(11.5),
+                    );
+                    let _ = path_resp.on_hover_text(format!("rclone: {}", full_path));
+                    if !self.message.is_empty() {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                status_banner_chars(ui, self.message_ok, self.message.as_str(), 64);
+                            },
+                        );
+                    }
+                });
+            });
+
+        let mut add_clicked = false;
+        let bottom_frame = egui::Frame::new()
+            .fill(UI_PANEL)
+            .inner_margin(egui::Margin::symmetric(14, 8));
+        egui::TopBottomPanel::bottom("bottom_panel")
+            .frame(bottom_frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let can_add = !busy && self.oauth.is_none() && self.add_form.is_none();
+                    if primary_button(ui, can_add, "+ Add account").clicked() {
+                        add_clicked = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mounted = self
+                            .cfg
+                            .accounts
+                            .iter()
+                            .filter(|a| pid_for_remote(&self.mounts, &a.remote).is_some())
+                            .count();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} accounts · {} mounted",
+                                self.cfg.accounts.len(),
+                                mounted
+                            ))
+                            .color(UI_MUTED)
+                            .size(12.0),
+                        );
+                    });
+                });
+            });
+
+        let mut row_action: Option<(usize, RowAction)> = None;
+        let central_frame = egui::Frame::new()
+            .fill(UI_BG)
+            .inner_margin(egui::Margin::symmetric(14, 12));
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ctx, |ui| {
+                if self.cfg.accounts.is_empty() {
+                    ui.add_space(48.0);
+                    ui.vertical_centered(|ui| {
+                        egui::Frame::new()
+                            .fill(UI_CARD)
+                            .stroke(egui::Stroke::new(1.0, UI_BORDER))
+                            .corner_radius(egui::CornerRadius::same(12))
+                            .inner_margin(egui::Margin::same(24))
+                            .show(ui, |ui| {
+                                ui.set_width(420.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("No mounts yet")
+                                            .color(UI_TEXT)
+                                            .strong()
+                                            .size(18.0),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Add a storage provider account to mount it as a Windows drive. OAuth, S3 keys, passwords, API keys and more are supported.",
+                                        )
+                                        .color(UI_MUTED)
+                                        .size(12.5),
+                                    );
+                                    ui.add_space(12.0);
+                                    let can_add = !busy
+                                        && self.oauth.is_none()
+                                        && self.add_form.is_none();
+                                    if primary_button(ui, can_add, "+ Add account").clicked() {
+                                        add_clicked = true;
+                                    }
+                                });
+                            });
+                    });
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let accounts = self.cfg.accounts.clone();
+                        for (i, acc) in accounts.iter().enumerate() {
+                            let letter = acc.drive_letter.trim().to_string();
+                            let task = acc.task_name();
+                            let (status, status_color) = self.gui_status(acc);
+                            egui::Frame::new()
+                                .fill(UI_CARD)
+                                .stroke(egui::Stroke::new(1.0, UI_BORDER))
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let (avatar_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(38.0, 38.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            avatar_rect,
+                                            egui::CornerRadius::same(8),
+                                            tint(UI_ACCENT, UI_CARD, 0.18),
+                                        );
+                                        ui.painter().rect_stroke(
+                                            avatar_rect,
+                                            egui::CornerRadius::same(8),
+                                            egui::Stroke::new(
+                                                1.0,
+                                                tint(UI_ACCENT, UI_CARD, 0.45),
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui.painter().text(
+                                            avatar_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            format!("{}:", letter),
+                                            egui::FontId::proportional(14.0),
+                                            UI_ACCENT,
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width(
+                                                (ui.available_width() - 176.0).max(160.0),
+                                            );
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(acc.remote.as_str())
+                                                        .color(UI_TEXT)
+                                                        .strong()
+                                                        .size(16.0),
+                                                );
+                                                let provider = {
+                                                    let p = acc.provider_label.trim();
+                                                    if p.is_empty() {
+                                                        "rclone"
+                                                    } else {
+                                                        p
+                                                    }
+                                                };
+                                                chip(
+                                                    ui,
+                                                    &format!(
+                                                        "{} · {}",
+                                                        provider,
+                                                        auth_display(&acc.auth)
+                                                    ),
+                                                    UI_MUTED,
+                                                    UI_CARD_HOVER,
+                                                );
+                                            });
+                                            ui.add_space(2.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                chip(
+                                                    ui,
+                                                    &format!("{}:", letter),
+                                                    UI_TEXT,
+                                                    UI_CARD_HOVER,
+                                                );
+                                                if !acc.volume_name.trim().is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(acc.volume_name.trim())
+                                                            .color(UI_MUTED)
+                                                            .size(12.0),
+                                                    );
+                                                }
+                                                if !task.trim().is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "· {}",
+                                                            task.trim()
+                                                        ))
+                                                        .color(UI_MUTED)
+                                                        .size(11.5),
+                                                    );
+                                                }
+                                            });
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                status_pill(ui, &status, status_color);
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let toggle_label =
+                                            if acc.enabled { "Turn off" } else { "Turn on" };
+                                        let toggle_tip = if acc.enabled {
+                                            "Unmount and disable this account"
+                                        } else {
+                                            "Enable and mount this account"
+                                        };
+                                        let toggle_resp = if acc.enabled {
+                                            secondary_button(ui, !busy, toggle_label)
+                                        } else {
+                                            primary_button(ui, !busy, toggle_label)
+                                        };
+                                        if toggle_resp.on_hover_text(toggle_tip).clicked()
+                                            && row_action.is_none()
+                                        {
+                                            row_action =
+                                                Some((i, RowAction::Toggle(!acc.enabled)));
+                                        }
+                                        if secondary_button(ui, !busy, "Open")
+                                            .on_hover_text(format!(
+                                                "Open {}:\\ in File Explorer",
+                                                letter
+                                            ))
+                                            .clicked()
+                                            && row_action.is_none()
+                                        {
+                                            row_action = Some((i, RowAction::Open));
+                                        }
+                                        if acc.auth.eq_ignore_ascii_case("oauth")
+                                            && secondary_button(ui, !busy, "Reconnect")
+                                                .on_hover_text(
+                                                    "Run OAuth sign-in again for this account",
+                                                )
+                                                .clicked()
+                                            && row_action.is_none()
+                                        {
+                                            row_action = Some((i, RowAction::Reconnect));
+                                        }
+                                        if danger_button(ui, !busy, "Remove")
+                                            .on_hover_text(
+                                                "Remove this account (the rclone remote is kept)",
+                                            )
+                                            .clicked()
+                                            && row_action.is_none()
+                                        {
+                                            row_action = Some((i, RowAction::Remove));
+                                        }
+                                    });
+                                });
+                            ui.add_space(8.0);
+                        }
+                    });
+            });
+
+        if do_refresh && !busy {
+            self.enqueue(Job::Refresh, "Refreshing...".to_string());
+        }
+        if add_clicked && !busy {
+            self.open_add_form();
+        }
+        if let Some((idx, action)) = row_action {
+            if !busy {
+                self.apply_row_action(idx, action);
+            }
+        }
+
+        self.show_add_window(ctx);
+        self.show_oauth_window(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preset_for(backend: &str, name: &str, id: &str, secret: &str) -> OAuthPreset {
+        OAuthPreset {
+            name: name.to_string(),
+            backend: backend.to_string(),
+            client_id: id.to_string(),
+            client_secret: secret.to_string(),
+        }
+    }
+
+    fn preset(name: &str, id: &str, secret: &str) -> OAuthPreset {
+        preset_for("drive", name, id, secret)
+    }
+
+    #[test]
+    fn upsert_adds_new_preset_trimmed() {
+        let mut v = Vec::new();
+        upsert_preset(&mut v, " drive ", "  Home  ", "  abc.apps.googleusercontent.com ", " s3cr3t ")
+            .expect("upsert");
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].name, "Home");
+        assert_eq!(v[0].backend, "drive");
+        assert_eq!(v[0].client_id, "abc.apps.googleusercontent.com");
+        assert_eq!(v[0].client_secret, "s3cr3t");
+    }
+
+    #[test]
+    fn upsert_overwrites_case_insensitive_and_updates_casing() {
+        let mut v = vec![preset("Home", "old-id", "old-secret")];
+        upsert_preset(&mut v, "drive", "hOmE", "new-id", "new-secret").expect("upsert");
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].name, "hOmE");
+        assert_eq!(v[0].client_id, "new-id");
+        assert_eq!(v[0].client_secret, "new-secret");
+    }
+
+    #[test]
+    fn upsert_rejects_empty_name() {
+        let mut v = Vec::new();
+        let err = upsert_preset(&mut v, "drive", "   ", "id", "secret").unwrap_err();
+        assert!(err.contains("required"), "unexpected error: {}", err);
+        assert!(v.is_empty());
+    }
+
+    #[test]
+    fn upsert_rejects_reserved_none_name() {
+        let mut v = Vec::new();
+        let err = upsert_preset(&mut v, "drive", "none", "id", "secret").unwrap_err();
+        assert!(err.contains("reserved"), "unexpected error: {}", err);
+        assert!(v.is_empty());
+    }
+
+    #[test]
+    fn upsert_rejects_empty_client_id() {
+        let mut v = Vec::new();
+        let err = upsert_preset(&mut v, "drive", "Home", "  ", "secret").unwrap_err();
+        assert!(err.contains("Client ID"), "unexpected error: {}", err);
+        assert!(v.is_empty());
+    }
+
+    #[test]
+    fn upsert_allows_empty_secret() {
+        let mut v = Vec::new();
+        upsert_preset(&mut v, "drive", "Home", "id", "").expect("upsert");
+        assert_eq!(v[0].client_secret, "");
+    }
+
+    #[test]
+    fn find_preset_matches_trimmed_case_insensitive() {
+        let v = vec![preset("Home", "id", "secret")];
+        assert!(find_preset(&v, "drive", " home ").is_some());
+        assert!(find_preset(&v, " DRIVE ", "HOME").is_some());
+        assert!(find_preset(&v, "drive", "WORK").is_none());
+        assert!(find_preset(&v, "drive", "   ").is_none());
+        assert!(find_preset(&v, "dropbox", "Home").is_none());
+    }
+
+    #[test]
+    fn remove_preset_is_case_insensitive_and_reports() {
+        let mut v = vec![preset("Home", "a", "b"), preset("Work", "c", "d")];
+        assert!(remove_preset(&mut v, "drive", "hOmE"));
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].name, "Work");
+        assert!(!remove_preset(&mut v, "drive", "Home"));
+        assert!(!remove_preset(&mut v, "drive", "  "));
+    }
+
+    #[test]
+    fn presets_are_scoped_per_backend() {
+        let mut v = Vec::new();
+        upsert_preset(&mut v, "drive", "Home", "drive-id", "drive-secret").expect("drive");
+        upsert_preset(&mut v, "dropbox", "Home", "dropbox-id", "dropbox-secret").expect("dropbox");
+        assert_eq!(v.len(), 2);
+        assert_eq!(find_preset(&v, "drive", "home").map(|p| p.client_id.as_str()), Some("drive-id"));
+        assert_eq!(find_preset(&v, "dropbox", "home").map(|p| p.client_id.as_str()), Some("dropbox-id"));
+        assert_eq!(find_preset(&v, "onedrive", "home").map(|p| p.client_id.as_str()), None);
+        // Upsert on one backend leaves the other untouched.
+        upsert_preset(&mut v, "dropbox", "home", "dropbox-id2", "").expect("update");
+        assert_eq!(v.len(), 2);
+        assert_eq!(find_preset(&v, "drive", "home").map(|p| p.client_id.as_str()), Some("drive-id"));
+        assert_eq!(find_preset(&v, "dropbox", "home").map(|p| p.client_id.as_str()), Some("dropbox-id2"));
+        // Drive-only filter (Stage A Add dialog) hides other backends.
+        let drive_only: Vec<&OAuthPreset> = v
+            .iter()
+            .filter(|p| p.backend.trim().eq_ignore_ascii_case("drive"))
+            .collect();
+        assert_eq!(drive_only.len(), 1);
+        assert_eq!(drive_only[0].client_id, "drive-id");
+        // Remove only the matching backend.
+        assert!(remove_preset(&mut v, "dropbox", "HOME"));
+        assert_eq!(v.len(), 1);
+        assert!(find_preset(&v, "drive", "Home").is_some());
+        assert!(find_preset(&v, "dropbox", "Home").is_none());
+    }
+
+    #[test]
+    fn parse_presets_missing_fields_default_empty_and_drive_backend() {
+        let v = parse_presets(r#"{"presets":[{"name":"Home"}]}"#);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].name, "Home");
+        assert_eq!(v[0].backend, "drive");
+        assert_eq!(v[0].client_id, "");
+        assert_eq!(v[0].client_secret, "");
+    }
+
+    #[test]
+    fn parse_presets_keeps_explicit_backend_and_fills_blank() {
+        let v = parse_presets(
+            r#"{"presets":[{"name":"A","backend":"dropbox","client_id":"x"},{"name":"B","backend":"  "}]}"#,
+        );
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].backend, "dropbox");
+        assert_eq!(v[0].client_id, "x");
+        assert_eq!(v[1].backend, "drive");
+    }
+
+    #[test]
+    fn parse_presets_invalid_or_empty_json_yields_empty() {
+        assert!(parse_presets("").is_empty());
+        assert!(parse_presets("not json").is_empty());
+        assert!(parse_presets("{}").is_empty());
+        assert!(parse_presets(r#"{"presets":null}"#).is_empty());
+    }
+
+    #[test]
+    fn preset_file_roundtrip_serialize_parse() {
+        let original = vec![
+            preset("Home", "home.apps.googleusercontent.com", "hunter2"),
+            preset_for("dropbox", "Work", "work.apps.googleusercontent.com", ""),
+        ];
+        let file = PresetFile {
+            presets: original.clone(),
+        };
+        let text = serde_json::to_string_pretty(&file).expect("serialize");
+        let parsed = parse_presets(&text);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "Home");
+        assert_eq!(parsed[0].backend, "drive");
+        assert_eq!(parsed[0].client_id, "home.apps.googleusercontent.com");
+        assert_eq!(parsed[0].client_secret, "hunter2");
+        assert_eq!(parsed[1].name, "Work");
+        assert_eq!(parsed[1].backend, "dropbox");
+        assert_eq!(parsed[1].client_secret, "");
+    }
+
+    #[test]
+    fn presets_path_ends_with_presets_file() {
+        assert!(presets_path().ends_with(PRESETS_FILE));
+        assert!(legacy_presets_path().ends_with(LEGACY_PRESETS_FILE));
+        assert_ne!(PRESETS_FILE, LEGACY_PRESETS_FILE);
+    }
+
+    #[test]
+    fn legacy_config_parses_with_migration_defaults() {
+        // Shape of the old gdrive_manager.json: no version, no account backend fields.
+        let legacy = r#"{
+            "accounts": [
+                {
+                    "remote": "gdrive",
+                    "drive_letter": "G",
+                    "volume_name": "Google Drive",
+                    "enabled": true,
+                    "task_name": "Rclone Google Drive Mount"
+                },
+                {
+                    "remote": "GoogleDrivetwo",
+                    "drive_letter": "A",
+                    "volume_name": "Google Drive",
+                    "enabled": true,
+                    "task_name": ""
+                }
+            ],
+            "rclone_path": "C:\\Users\\someone\\AppData\\Local\\Microsoft\\WinGet\\Links\\rclone.exe"
+        }"#;
+        let cfg: Config = serde_json::from_str(legacy).expect("legacy config parses");
+        assert_eq!(cfg.version, 0);
+        assert_eq!(cfg.accounts.len(), 2);
+        for acc in &cfg.accounts {
+            assert_eq!(acc.backend, "drive");
+            assert_eq!(acc.provider_label, "Google Drive");
+            assert_eq!(acc.auth, "oauth");
+        }
+        assert_eq!(cfg.accounts[0].task_name, "Rclone Google Drive Mount");
+        assert_eq!(cfg.accounts[1].task_name(), "Rclone Mount GoogleDrivetwo");
+        assert!(cfg.rclone_path.is_some());
+
+        // Saving stamps version 2 and keeps the new account fields.
+        let mut migrated = cfg.clone();
+        migrated.version = CONFIG_VERSION;
+        let text = serde_json::to_string_pretty(&migrated).expect("serialize");
+        let back: Config = serde_json::from_str(&text).expect("reparse");
+        assert_eq!(back.version, 2);
+        assert_eq!(back.accounts[0].backend, "drive");
+        assert_eq!(back.accounts[0].provider_label, "Google Drive");
+        assert_eq!(back.accounts[0].auth, "oauth");
+    }
+
+    #[test]
+    fn seed_config_is_drive_account_with_version() {
+        let cfg = seed_config();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(cfg.accounts.len(), 1);
+        let acc = &cfg.accounts[0];
+        assert_eq!(acc.backend, "drive");
+        assert_eq!(acc.provider_label, "Google Drive");
+        assert_eq!(acc.auth, "oauth");
+        assert_eq!(acc.remote, "gdrive");
+        assert_eq!(acc.task_name(), "Rclone Google Drive Mount");
+    }
+
+    #[test]
+    fn account_new_drive_sets_backend_fields() {
+        let acc = Account::new_drive(
+            "gdrive".to_string(),
+            "G".to_string(),
+            "Google Drive".to_string(),
+            false,
+            String::new(),
+        );
+        assert_eq!(acc.backend, "drive");
+        assert_eq!(acc.provider_label, "Google Drive");
+        assert_eq!(acc.auth, "oauth");
+        assert_eq!(acc.task_name(), "Rclone Mount gdrive");
+    }
+
+    #[test]
+    fn task_xml_stamps_v3_marker_exe_and_rclone() {
+        let acc = Account::new_drive(
+            "gdrive".to_string(),
+            "G".to_string(),
+            "Google Drive".to_string(),
+            true,
+            "Rclone Google Drive Mount".to_string(),
+        );
+        let exe = "C:\\Tools\\MountStorage.exe";
+        let rclone = "C:\\Tools\\bin\\rclone.exe";
+        let xml = task_xml(&acc, rclone, exe);
+        assert!(xml.contains(HELPER_MARKER));
+        assert!(!xml.contains(LEGACY_HELPER_MARKER));
+        assert!(xml.contains("--mount-helper &quot;C:\\Tools\\bin\\rclone.exe&quot; mount gdrive: G:"));
+        assert!(xml.contains("<Command>C:\\Tools\\MountStorage.exe</Command>"));
+        assert!(task_xml_is_helper(&xml, exe, rclone));
+    }
+
+    #[test]
+    fn task_xml_helper_check_accepts_v3_and_rejects_legacy_or_wrong_paths() {
+        let acc = Account::new_drive(
+            "gdrive".to_string(),
+            "G".to_string(),
+            "Google Drive".to_string(),
+            true,
+            "Rclone Google Drive Mount".to_string(),
+        );
+        let exe = "C:\\Tools\\MountStorage.exe";
+        let rclone = "C:\\Tools\\bin\\rclone.exe";
+        let xml = task_xml(&acc, rclone, exe);
+        assert!(task_xml_is_helper(&xml, exe, rclone));
+        assert!(task_xml_is_helper(&xml, &exe.to_ascii_uppercase(), rclone));
+
+        // Wrong rclone path (e.g. WinGet vanilla rclone) must not validate.
+        let other_rclone = "C:\\Users\\x\\AppData\\Local\\Microsoft\\WinGet\\Links\\rclone.exe";
+        assert!(!task_xml_is_helper(&xml, exe, other_rclone));
+        // Wrong exe path must not validate.
+        assert!(!task_xml_is_helper(&xml, "C:\\Old\\gdrive_manager.exe", rclone));
+        // Legacy v2 helper task must be migrated.
+        let legacy_xml = xml
+            .replace(HELPER_MARKER, LEGACY_HELPER_MARKER)
+            .replace("MountStorage.exe", "gdrive_manager.exe");
+        assert!(!task_xml_is_helper(&legacy_xml, exe, rclone));
+        assert!(!task_xml_is_helper(&legacy_xml, "C:\\Old\\gdrive_manager.exe", rclone));
+        // Direct rclone task (no helper) must be migrated.
+        let direct = format!(
+            "<Task><Actions><Exec><Command>{}</Command><Arguments>mount gdrive: G:</Arguments></Exec></Actions></Task>",
+            rclone
+        );
+        assert!(!task_xml_is_helper(&direct, exe, rclone));
+    }
+
+    fn blank_cfg() -> Config {
+        Config {
+            version: CONFIG_VERSION,
+            accounts: Vec::new(),
+            rclone_path: None,
+        }
+    }
+
+    fn expect_validation_err(
+        res: Result<ValidAdd, (String, Option<String>)>,
+    ) -> (String, Option<String>) {
+        match res {
+            Err(e) => e,
+            Ok(_) => panic!("expected validation error"),
+        }
+    }
+
+    fn free_letter_for(cfg: &Config) -> String {
+        let mask = logical_drives_mask();
+        for c in b'A'..=b'Z' {
+            let l = (c as char).to_string();
+            let used_by_cfg = cfg
+                .accounts
+                .iter()
+                .any(|a| a.drive_letter.trim().eq_ignore_ascii_case(&l));
+            if mask & (1u32 << (c - b'A')) == 0 && !used_by_cfg {
+                return l;
+            }
+        }
+        panic!("no free drive letter for test");
+    }
+
+    fn form_for_display(display: &str, cfg: &Config) -> AddForm {
+        let catalog = providers::catalog_entries();
+        let idx = catalog
+            .iter()
+            .position(|e| e.display == display)
+            .unwrap_or_else(|| panic!("catalog display '{}'", display));
+        let e = catalog[idx];
+        AddForm {
+            step: AddStep::Configure,
+            search: String::new(),
+            category: "All".to_string(),
+            catalog_idx: Some(idx),
+            remote: "testremote".to_string(),
+            letter: free_letter_for(cfg),
+            volume: e.display.to_string(),
+            remote_edited: true,
+            values: e
+                .presets
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            preset_name: String::new(),
+            error: String::new(),
+            invalid_field: None,
+        }
+    }
+
+    #[test]
+    fn build_create_args_oauth_excludes_auth_and_config_keys_deterministically() {
+        let vals: Vec<(String, String)> = [
+            ("token", "tok"),
+            ("auth_url", "https://auth.example/"),
+            ("token_url", "https://token.example/"),
+            ("client_credentials", "true"),
+            ("config_is_local", "false"),
+            ("config_refresh_token", "x"),
+            ("scope", "drive"),
+            ("client_secret", "sec1"),
+            ("client_id", "id1"),
+            ("root_folder_id", "   "),
+            ("", "ignored"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let args = build_create_args("gd", "drive", &vals, true);
+        let got: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(
+            got,
+            vec![
+                "config",
+                "create",
+                "gd",
+                "drive",
+                "client_id",
+                "id1",
+                "client_secret",
+                "sec1",
+                "scope",
+                "drive",
+            ]
+        );
+        for banned in ["token", "auth_url", "token_url", "client_credentials", "config_is_local"] {
+            assert!(!got.contains(&banned), "oauth args leaked key {}", banned);
+        }
+    }
+
+    #[test]
+    fn build_create_args_nonoauth_keeps_nonempty_values_sorted() {
+        let vals: Vec<(String, String)> = [
+            ("url", " https://example.com/dav/ "),
+            ("user", "alice"),
+            ("pass", "pw"),
+            ("vendor", "   "),
+            ("bearer_token", "tok"),
+            ("token", "keep"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let args = build_create_args("dav", "webdav", &vals, false);
+        let got: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(
+            got,
+            vec![
+                "config",
+                "create",
+                "dav",
+                "webdav",
+                "bearer_token",
+                "tok",
+                "pass",
+                "pw",
+                "token",
+                "keep",
+                "url",
+                "https://example.com/dav/",
+                "user",
+                "alice",
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_add_enforces_required_dynamic_fields() {
+        let cfg = blank_cfg();
+
+        let mut f = form_for_display("Terabox", &cfg);
+        let (msg, field) = expect_validation_err(validate_add(&cfg, &f));
+        assert!(msg.starts_with("Required:"), "terabox msg: {}", msg);
+        assert_eq!(field.as_deref(), Some("cookie"));
+        f.values.insert("cookie".to_string(), "browser-cookie".to_string());
+        let v = validate_add(&cfg, &f).expect("terabox with cookie");
+        assert_eq!(v.backend, "terabox");
+        assert_eq!(v.auth, "apikey");
+        assert_eq!(v.provider_label, "Terabox");
+
+        let mut f = form_for_display("Alist", &cfg);
+        let (msg, field) = expect_validation_err(validate_add(&cfg, &f));
+        assert!(msg.starts_with("Required:"), "alist msg: {}", msg);
+        assert_eq!(field.as_deref(), Some("url"));
+        f.values.insert("url".to_string(), "https://alist.example/".to_string());
+        assert!(validate_add(&cfg, &f).is_ok());
+
+        let mut f = form_for_display("WebDAV", &cfg);
+        let (msg, field) = expect_validation_err(validate_add(&cfg, &f));
+        assert!(msg.starts_with("Required:"), "webdav msg: {}", msg);
+        assert_eq!(field.as_deref(), Some("url"));
+        f.values.insert("url".to_string(), "https://dav.example/".to_string());
+        f.values.insert("vendor".to_string(), String::new());
+        assert!(validate_add(&cfg, &f).is_ok());
+    }
+
+    #[test]
+    fn validate_add_s3_requires_provider_and_endpoint_for_other() {
+        let cfg = blank_cfg();
+        let mut f = form_for_display("Amazon S3 (compatible)", &cfg);
+        let (msg, field) = expect_validation_err(validate_add(&cfg, &f));
+        assert!(msg.starts_with("Required:"), "s3 msg: {}", msg);
+        assert_eq!(field.as_deref(), Some("provider"));
+        f.values.insert("provider".to_string(), "Other".to_string());
+        let (msg, field) = expect_validation_err(validate_add(&cfg, &f));
+        assert!(msg.starts_with("Required:"), "s3 other msg: {}", msg);
+        assert_eq!(field.as_deref(), Some("endpoint"));
+        f.values.insert("provider".to_string(), "AWS".to_string());
+        f.values.insert("access_key_id".to_string(), "AKIA".to_string());
+        let v = validate_add(&cfg, &f).expect("generic s3 with provider");
+        assert_eq!(v.backend, "s3");
+        let map: BTreeMap<String, String> = v.values.iter().cloned().collect();
+        assert_eq!(map.get("provider").map(String::as_str), Some("AWS"));
+        assert_eq!(map.get("access_key_id").map(String::as_str), Some("AKIA"));
+
+        // Brand preset satisfies provider; exported values include the preset.
+        let f = form_for_display("Amazon S3", &cfg);
+        let v = validate_add(&cfg, &f).expect("brand s3");
+        let map: BTreeMap<String, String> = v.values.iter().cloned().collect();
+        assert_eq!(map.get("provider").map(String::as_str), Some("AWS"));
+    }
+
+    #[test]
+    fn validate_add_local_ok_and_remote_letter_rules_preserved() {
+        let mut cfg = blank_cfg();
+        let f = form_for_display("The local filesystem", &cfg);
+        let v = validate_add(&cfg, &f).expect("local provider valid");
+        assert_eq!(v.backend, "local");
+        assert_eq!(v.auth, "special");
+        assert_eq!(v.remote, "testremote");
+        assert_eq!(v.provider_label, "The local filesystem");
+        assert_eq!(v.volume, "The local filesystem");
+        assert_eq!(v.form_idx, f.catalog_idx);
+        assert_eq!(account_from_valid(&v).enabled, false);
+
+        let mut bad = form_for_display("The local filesystem", &cfg);
+        bad.remote = "bad name".to_string();
+        assert_eq!(expect_validation_err(validate_add(&cfg, &bad)).1.as_deref(), Some("remote"));
+        bad.remote = "testremote".to_string();
+        bad.letter = "GG".to_string();
+        assert_eq!(expect_validation_err(validate_add(&cfg, &bad)).1.as_deref(), Some("letter"));
+
+        // Existing managed remote/letter conflict.
+        cfg.accounts.push(account_from_valid(&v));
+        let mut dup = form_for_display("The local filesystem", &cfg);
+        dup.remote = "testremote".to_string();
+        dup.letter = free_letter_for(&cfg);
+        assert_eq!(expect_validation_err(validate_add(&cfg, &dup)).1.as_deref(), Some("remote"));
+        dup.remote = "otherremote".to_string();
+        dup.letter = v.letter.clone();
+        assert_eq!(expect_validation_err(validate_add(&cfg, &dup)).1.as_deref(), Some("letter"));
+    }
+
+    #[test]
+    fn dump_remote_type_finds_remote_case_insensitively() {
+        let dump = r#"{"gdrive":{"type":"drive","scope":"drive"},"dav":{"type":"webdav"}}"#;
+        assert_eq!(
+            dump_remote_type(dump, "gdrive").unwrap().as_deref(),
+            Some("drive")
+        );
+        assert_eq!(
+            dump_remote_type(dump, "GDRIVE").unwrap().as_deref(),
+            Some("drive")
+        );
+        assert_eq!(
+            dump_remote_type(dump, " Dav ").unwrap().as_deref(),
+            Some("webdav")
+        );
+        assert_eq!(dump_remote_type(dump, "missing").unwrap(), None);
+        assert!(dump_remote_type("not json", "x").is_err());
+    }
+
+    #[test]
+    fn unique_remote_name_suffixes_on_collision() {
+        let mut cfg = blank_cfg();
+        assert_eq!(unique_remote_name(&cfg, "googledrive"), "googledrive");
+        cfg.accounts.push(Account::new_drive(
+            "GoogleDrive".to_string(),
+            "G".to_string(),
+            "Google Drive".to_string(),
+            false,
+            String::new(),
+        ));
+        assert_eq!(unique_remote_name(&cfg, "googledrive"), "googledrive2");
+        cfg.accounts.push(Account::new_drive(
+            "googledrive2".to_string(),
+            "H".to_string(),
+            "Google Drive".to_string(),
+            false,
+            String::new(),
+        ));
+        assert_eq!(unique_remote_name(&cfg, "googledrive"), "googledrive3");
+    }
+}
+

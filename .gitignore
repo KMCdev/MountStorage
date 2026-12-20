@@ -1,0 +1,21 @@
+# Build output and local binaries
+/target/
+/MountStorage.exe
+/gdrive_manager.exe
+/gdrive-toggle.exe
+/gdrive-toggle.rs
+/bin/rclone.exe
+*.pdb
+*.tmp
+
+# Local runtime config and credentials
+/mountstorage.json
+/mountstorage_oauth_presets.json
+/gdrive_manager.json
+/gdrive_oauth_presets.json
+/oauth_*.log
+/manager.log
+
+# Legacy local docs / temp task XML
+/README.txt
+/mountstorage_task_*.xml

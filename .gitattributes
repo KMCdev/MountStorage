@@ -1,0 +1,7 @@
+* text=auto
+*.png binary
+*.gif binary
+*.ico binary
+*.rgba binary
+*.mp4 binary
+*.exe binary
