@@ -29,7 +29,7 @@
 
 <p align="center"><img src="assets/demo.gif" alt="MountStorage animated demo" width="100%"></p>
 
-*27 s animated tour · rendered from real MountStorage captures*
+*27 s animated tour · looping GIF preview above · rendered from real MountStorage captures*
 
 <a href="assets/demo.gif">GIF preview</a> · <a href="assets/demo.mp4">MP4 download</a>
 

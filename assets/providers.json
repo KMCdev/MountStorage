@@ -2386,7 +2386,7 @@
                 "Name": "user",
                 "FieldName": "",
                 "Help": "FTP username.",
-                "Default": "MAINLAPRAE\\knze2",
+                "Default": "",
                 "Value": null,
                 "Hide": 0,
                 "Required": false,
@@ -2395,8 +2395,8 @@
                 "Advanced": false,
                 "Exclusive": false,
                 "Sensitive": true,
-                "DefaultStr": "MAINLAPRAE\\knze2",
-                "ValueStr": "MAINLAPRAE\\knze2",
+                "DefaultStr": "",
+                "ValueStr": "",
                 "Type": "string"
             },
             {
@@ -4733,7 +4733,7 @@
                 "Name": "user",
                 "FieldName": "",
                 "Help": "SSH username.",
-                "Default": "MAINLAPRAE\\knze2",
+                "Default": "",
                 "Value": null,
                 "Hide": 0,
                 "Required": false,
@@ -4742,8 +4742,8 @@
                 "Advanced": false,
                 "Exclusive": false,
                 "Sensitive": true,
-                "DefaultStr": "MAINLAPRAE\\knze2",
-                "ValueStr": "MAINLAPRAE\\knze2",
+                "DefaultStr": "",
+                "ValueStr": "",
                 "Type": "string"
             },
             {
@@ -11183,7 +11183,7 @@
                 "Name": "db_path",
                 "FieldName": "",
                 "Help": "Directory to store file structure metadata DB.\n\nThe remote name is used as the DB file name.",
-                "Default": "C:\\Users\\knze2\\AppData\\Local\\rclone\\cache-backend",
+                "Default": "",
                 "Value": null,
                 "Hide": 0,
                 "Required": false,
@@ -11192,15 +11192,15 @@
                 "Advanced": true,
                 "Exclusive": false,
                 "Sensitive": false,
-                "DefaultStr": "C:\\Users\\knze2\\AppData\\Local\\rclone\\cache-backend",
-                "ValueStr": "C:\\Users\\knze2\\AppData\\Local\\rclone\\cache-backend",
+                "DefaultStr": "",
+                "ValueStr": "",
                 "Type": "string"
             },
             {
                 "Name": "chunk_path",
                 "FieldName": "",
                 "Help": "Directory to cache chunk files.\n\nPath to where partial file data (chunks) are stored locally. The remote\nname is appended to the final path.\n\nThis config follows the \"--cache-db-path\". If you specify a custom\nlocation for \"--cache-db-path\" and don't specify one for \"--cache-chunk-path\"\nthen \"--cache-chunk-path\" will use the same path as \"--cache-db-path\".",
-                "Default": "C:\\Users\\knze2\\AppData\\Local\\rclone\\cache-backend",
+                "Default": "",
                 "Value": null,
                 "Hide": 0,
                 "Required": false,
@@ -11209,8 +11209,8 @@
                 "Advanced": true,
                 "Exclusive": false,
                 "Sensitive": false,
-                "DefaultStr": "C:\\Users\\knze2\\AppData\\Local\\rclone\\cache-backend",
-                "ValueStr": "C:\\Users\\knze2\\AppData\\Local\\rclone\\cache-backend",
+                "DefaultStr": "",
+                "ValueStr": "",
                 "Type": "string"
             },
             {
