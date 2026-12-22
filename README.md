@@ -69,7 +69,7 @@ MountStorage turns that into a small Windows tray app:
 - **Add any cloud from a form** built from the bundled rclone backend metadata — labels, help text, defaults, examples, required markers and advanced fields all come from the app itself.
 - **Sign in through your browser** for OAuth providers, with a waiting window that watches the rclone log.
 - **Mount at logon** with one Windows Task Scheduler task per remote, running rclone through a hidden helper so no console window flashes.
-- **Stay out of the way** in the notification area; closing the window hides it while mounts keep running.
+- **Stay out of the way** in the notification area; closing the window hides it while mounts keep running (an optional bottom-bar checkbox makes X exit instead).
 
 ## Features
 
@@ -81,7 +81,7 @@ MountStorage turns that into a small Windows tray app:
 - **Multiple accounts**, each mapped to its own drive letter and volume label; drive-letter conflicts are caught before saving.
 - **Per-account status pills**: `Running · PID`, `Stopped` and `Off`, refreshed from the live mount list.
 - **Per-remote logon tasks** that keep the enabled/disabled state in sync with your account switches.
-- **Tray-first behavior**: X hides to the notification area; tray *Open* restores the window; tray *Close* exits and stops managed mounts.
+- **Tray-first behavior**: X hides to the notification area by default; tray *Open* restores the window; tray *Close* exits and stops managed mounts. The bottom-bar **Disable X → move to tray (show hidden icons)** checkbox (off by default) makes X exit and stop managed mounts instead.
 - **CLI for scripting**: `--status`, `--on <remote>`, `--off <remote>` and `--sync`.
 - **Legacy migration** from the old gdrive_manager config, OAuth presets and scheduled tasks.
 - **Bundled rclone-extra**: the release zip ships `bin\rclone.exe` (v1.76.1-extra) so it works out of the box; a system rclone is used as a fallback.
@@ -125,7 +125,7 @@ The Add account wizard lists **145 curated presets** covering **75 backends**. E
 4. Choose a provider and fill in the dynamic form. For OAuth providers, finish the browser sign-in while the waiting window is open; for S3-compatible brands, paste your access key ID and secret (presets fill endpoint/provider values for you).
 5. Set the **remote name**, **drive letter** and **volume name**, then click **Add account**.
 6. Click **Turn on** to mount now and enable auto-start at logon. The card switches to a green `Running · PID` pill.
-7. Close the window with **X** — MountStorage hides to the tray and your mounts stay up. Use the tray icon to restore or quit.
+7. Close the window with **X** — MountStorage hides to the tray and your mounts stay up. Use the tray icon to restore or quit. Tick **Disable X → move to tray (show hidden icons)** in the bottom bar if you want X to exit and stop managed mounts instead.
 
 The release zip contains:
 
@@ -159,7 +159,7 @@ Card actions:
 - **Turn off** — stops that remote's rclone mount and marks the account disabled (task disabled).
 - **Open** — opens the mounted drive letter in File Explorer.
 - **Reconnect** (OAuth accounts only) — runs rclone's OAuth reconnect flow for that remote.
-- **Edit** — change the account's drive letter and volume name. When the account is stopped, the scheduled task is rewritten right away; when it is mounted, the change is saved and applies after the next **Turn off** / **Turn on**.
+- **Edit** — change the account's drive letter and volume name. For OAuth accounts the dialog also shows the **Client ID** and **Client secret** stored in rclone's config for that remote (the secret is masked and left blank to keep the current one); saving new credentials writes them to rclone's config and starts **Reconnect** so sign-in uses them. Drive letter and volume changes rewrite the scheduled task right away when the account is stopped, and apply after the next **Turn off** / **Turn on** when it is mounted.
 - **Remove** — stops the mount, deletes the account's scheduled task and removes the account from `mountstorage.json`; the rclone remote itself is kept.
 - **Cache files on disk** (checkbox, off by default) — turns rclone's VFS cache on for this account and stores the choice in `mountstorage.json`. When the account is stopped, the scheduled task is rewritten right away; when it is mounted, the change is saved and applies after the next **Turn off** / **Turn on**.
 
@@ -170,15 +170,16 @@ While a background job (startup sync, refresh, turn on/off, remove, OAuth follow
 1. **Choose provider** — search box, category chips and a scrollable list of provider cards showing auth method, category, note and an *Extra* badge for rclone-extra backends.
 2. **Configure** — a *Mount* section (remote name, drive letter, volume name) and a *Connection* / *Sign in* section with dynamic fields. Required fields are marked with a red asterisk, help text is available on hover, booleans render as checkboxes, enums as combo boxes (editable where rclone allows custom values), and secrets are masked. Fixed catalog presets are shown as read-only chips. Invalid fields get a red outline.
    - Non-OAuth providers tuck less common fields under a collapsed **Advanced options** header.
-   - OAuth providers show an **OAuth client preset** section: choose *None* or a saved preset for that backend, name a new preset, and save or delete it.
+   - OAuth providers show an **OAuth client preset** section: choose *None* or a saved preset for that backend, name a new preset, and save or delete it. A **Saved presets** list below shows every saved preset across all backends, each with its own **Delete** button (works for other backends too, not just the current provider). **Google Drive** requires your own Client ID and Client secret (rclone's shared Drive client is retired; a blank pair fails at token exchange).
 
 ### OAuth waiting window
 
-When an OAuth sign-in starts, a small window titled *Sign in to \<provider\>* shows a spinner, the name of the log file being watched, the latest log line, an **Open sign-in page** button (in case the browser did not open) and **Cancel**.
+When an OAuth sign-in starts, a small window titled *Sign in to \<provider\>* shows a spinner, the latest log line, an **Open sign-in page** button (in case the browser did not open) and **Cancel**.
 
 ### Tray behavior
 
-- **X** on the window hides MountStorage to the notification area; mounts stay active. (If the tray icon cannot be created, X exits instead.)
+- **X** on the window hides MountStorage to the notification area by default; mounts stay active. (If the tray icon cannot be created, X exits instead.)
+- **Disable X → move to tray (show hidden icons)** — optional checkbox in the bottom bar, off by default. When checked, X performs a full shutdown instead: it removes the tray icon immediately, cancels any in-progress OAuth sign-in, stops managed rclone mounts and aligns task enabled states, like tray *Close*. The choice is saved as `disable_close_to_tray` in `mountstorage.json` and the checkbox is disabled while a background job runs.
 - **Left-click / double-click** the tray icon restores the window.
 - **Right-click → Open** restores the window.
 - **Right-click → Close** exits the app, cancels any in-progress OAuth sign-in and stops all managed rclone mounts. Task enabled states stay aligned with `mountstorage.json`.
@@ -221,15 +222,15 @@ MountStorage.exe --sync            # resolve rclone, create/migrate logon tasks,
 
 | File | What it holds |
 | --- | --- |
-| `mountstorage.json` | Account config next to the exe (version 2): `rclone_path` plus each account's backend, provider label, auth kind, remote, drive letter, volume name, enabled flag, task name and VFS cache flag (`vfs_cache`, off by default) |
-| `mountstorage_oauth_presets.json` | Saved OAuth client ID / secret presets, **stored in plain text** |
-| `oauth_<remote>.log` | Per-remote OAuth sign-in logs written while a browser sign-in runs |
+| `mountstorage.json` | Account config next to the exe (version 2): `rclone_path`, `disable_close_to_tray` (off by default; when true, X exits instead of hiding to the tray) plus each account's backend, provider label, auth kind, remote, drive letter, volume name, enabled flag, task name and VFS cache flag (`vfs_cache`, off by default) |
+| `mountstorage_oauth_presets.json` | Saved OAuth client ID / client secret presets. `client_secret` is encrypted with Windows DPAPI (bound to the current Windows user on this machine) as an `enc:v1:` value; `client_id` stays plain text |
+| `oauth_<remote>.log` | Temporary per-remote OAuth sign-in log written while a browser sign-in runs; deleted when the flow ends and stale ones are scrubbed at startup |
 | `manager.log` | Append-only app and CLI log |
 | `bin\rclone.exe` | Bundled rclone-extra v1.76.1-extra |
 | `assets\providers.json` | Embedded backend metadata (compiled into the exe) |
 | `%APPDATA%\rclone\rclone.conf` | rclone's own configuration, including remote tokens and credentials |
 
-**Keep these local.** `mountstorage.json`, `mountstorage_oauth_presets.json`, `manager.log`, `oauth_*.log` and `rclone.conf` can contain credentials or tokens. They are listed in `.gitignore` and should never be committed or shared. Prefer app passwords for WebDAV, Nextcloud, ownCloud, Fastmail Files and similar hosts, and revoke credentials you no longer use.
+**Keep these local.** `mountstorage.json`, `mountstorage_oauth_presets.json`, `manager.log` and `rclone.conf` can contain credentials or tokens; OAuth sign-in logs are temporary and removed automatically when a sign-in ends (stale ones are scrubbed at startup). None of these files should be committed or shared — they are listed in `.gitignore`. Preset client secrets are DPAPI-encrypted and only readable by the same Windows user on the same machine; if a preset secret can no longer be decrypted (for example after moving the file to another PC or user), re-enter it in the Add wizard. Prefer app passwords for WebDAV, Nextcloud, ownCloud, Fastmail Files and similar hosts, and revoke credentials you no longer use.
 
 ## Build from source
 
@@ -248,14 +249,17 @@ rustup run 1.95.0-x86_64-pc-windows-msvc cargo build --release
 Copy-Item -Force .\target\release\mountstorage.exe .\MountStorage.exe
 ```
 
-- The test suite has **56 tests**.
+- The test suite has **75 tests**.
 - If `bin\rclone.exe` is missing, the app falls back to `rclone.exe` next to the exe, a saved `rclone_path`, `rclone` on `PATH`, WinGet Links, `Program Files\rclone` and scoop shims. Some backends only exist in rclone-extra, so the bundled binary is recommended.
 - **Replacing a running copy:** if MountStorage is already managing mounts, its helper locks `MountStorage.exe`. First run `.\MountStorage.exe --off <remote>` for each mounted remote, copy the new exe over `MountStorage.exe`, then restore with `.\MountStorage.exe --on <remote>` and run `.\MountStorage.exe --sync`.
 - **Fresh config note:** when building and running from source with no `mountstorage.json` and no legacy config present, the app seeds a sample `gdrive` account on drive `G:` so the window is not empty. Remove it with the card's *Remove* button (or edit `mountstorage.json`) before adding your own accounts.
 
 ## Troubleshooting
 
-- **Sign-in seems stuck or fails** — open `oauth_<remote>.log` next to the exe; the last line is also shown in the app and in the waiting window. Click *Open sign-in page* if the browser did not open.
+- **Sign-in seems stuck or fails** — the status banner and `manager.log` show rclone's most useful line from the tail of the temporary `oauth_<remote>.log` (preferring the last `Fatal error:` line), with any token or secret values redacted to `[redacted]`. The temporary log is deleted when the sign-in flow ends. Click *Open sign-in page* if the browser did not open.
+- **A saved OAuth preset has no Client secret** — preset secrets are encrypted with Windows DPAPI for the current Windows user and machine. If the presets file was copied from another PC or user, the secret cannot be decrypted and is left empty (a warning is written to `manager.log`); re-enter the Client secret and save the preset again.
+- **`invalid_client` / "The provided client secret is invalid"** — the remote's stored OAuth client secret in `rclone.conf` does not match its Client ID (or the client was rotated/removed in the provider console). Google Drive also requires your own Client ID and Client secret when adding the account (rclone's shared Drive client is retired). Open **Edit** on the account, enter the matching Client ID and Client secret, and save: both are written to rclone's config and **Reconnect** starts with the new client.
+- **`didn't find section in config file`** — the typed remote name differs in letter case from the section in rclone's config. Remote names are matched exactly (rclone config sections are case-sensitive); use the exact casing shown by `rclone listremotes`, or pick another name to create a new remote.
 - **"Remote already exists"** — an existing rclone remote that already connects is adopted without re-authentication. An OAuth remote without a valid token runs `config reconnect` instead of `config create`; a backend type mismatch is reported instead of overwritten.
 - **New non-OAuth account fails** — the app runs `config create` hidden and then tests the connection with `rclone lsd`; on failure it removes the newly created remote again so nothing is left half-configured. Re-check the credentials and try again.
 - **Drive letter rejected** — letters already used by Windows or by another MountStorage account are refused; pick a free letter.

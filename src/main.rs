@@ -72,6 +72,38 @@ extern "system" {
     fn Process32FirstW(hSnapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(hSnapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
     fn CloseHandle(hObject: isize) -> i32;
+    fn LocalFree(hMem: *mut c_void) -> *mut c_void;
+}
+
+#[repr(C)]
+struct DataBlob {
+    cb_data: u32,
+    pb_data: *mut u8,
+}
+
+const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+const SECRET_ENTROPY: &[u8] = b"MountStorage/oauth-preset/v1";
+
+#[link(name = "crypt32")]
+extern "system" {
+    fn CryptProtectData(
+        p_data_in: *const DataBlob,
+        sz_data_descr: *const u16,
+        p_optional_entropy: *const DataBlob,
+        pv_reserved: *mut c_void,
+        p_prompt_struct: *mut c_void,
+        dw_flags: u32,
+        p_data_out: *mut DataBlob,
+    ) -> i32;
+    fn CryptUnprotectData(
+        p_data_in: *const DataBlob,
+        ppsz_data_descr: *mut *mut u16,
+        p_optional_entropy: *const DataBlob,
+        pv_reserved: *mut c_void,
+        p_prompt_struct: *mut c_void,
+        dw_flags: u32,
+        p_data_out: *mut DataBlob,
+    ) -> i32;
 }
 
 #[link(name = "user32")]
@@ -236,6 +268,9 @@ struct Config {
     accounts: Vec<Account>,
     #[serde(default)]
     rclone_path: Option<String>,
+    /// When true, clicking the window X exits the app instead of hiding to the tray.
+    #[serde(default)]
+    disable_close_to_tray: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -311,6 +346,7 @@ impl Default for Config {
             version: CONFIG_VERSION,
             accounts: Vec::new(),
             rclone_path: None,
+            disable_close_to_tray: false,
         }
     }
 }
@@ -350,6 +386,7 @@ fn seed_config() -> Config {
             "Rclone Google Drive Mount".to_string(),
         )],
         rclone_path: None,
+        disable_close_to_tray: false,
     }
 }
 
@@ -434,6 +471,156 @@ fn load_config() -> Config {
 
 const PRESETS_FILE: &str = "mountstorage_oauth_presets.json";
 const LEGACY_PRESETS_FILE: &str = "gdrive_oauth_presets.json";
+const SECRET_PREFIX: &str = "enc:v1:";
+
+/// Protect a secret with Windows DPAPI (current-user scope, extra entropy).
+fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
+    if plain.is_empty() {
+        return None;
+    }
+    let entropy = DataBlob {
+        cb_data: SECRET_ENTROPY.len() as u32,
+        pb_data: SECRET_ENTROPY.as_ptr() as *mut u8,
+    };
+    let input = DataBlob {
+        cb_data: plain.len() as u32,
+        pb_data: plain.as_ptr() as *mut u8,
+    };
+    let mut out = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            std::ptr::null(),
+            &entropy,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out,
+        )
+    };
+    if ok == 0 || out.pb_data.is_null() {
+        return None;
+    }
+    let blob = unsafe {
+        let slice = if out.cb_data == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(out.pb_data, out.cb_data as usize)
+        };
+        let v = slice.to_vec();
+        LocalFree(out.pb_data as *mut c_void);
+        v
+    };
+    if blob.is_empty() {
+        None
+    } else {
+        Some(blob)
+    }
+}
+
+/// Reverse `dpapi_protect`. Returns None when the blob is not for this user
+/// or was not produced with the same entropy.
+fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
+    if blob.is_empty() {
+        return None;
+    }
+    let entropy = DataBlob {
+        cb_data: SECRET_ENTROPY.len() as u32,
+        pb_data: SECRET_ENTROPY.as_ptr() as *mut u8,
+    };
+    let input = DataBlob {
+        cb_data: blob.len() as u32,
+        pb_data: blob.as_ptr() as *mut u8,
+    };
+    let mut out = DataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            std::ptr::null_mut(),
+            &entropy,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out,
+        )
+    };
+    if ok == 0 || out.pb_data.is_null() {
+        return None;
+    }
+    let plain = unsafe {
+        let slice = if out.cb_data == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(out.pb_data, out.cb_data as usize)
+        };
+        let v = slice.to_vec();
+        LocalFree(out.pb_data as *mut c_void);
+        v
+    };
+    Some(plain)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    fn nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Some(out)
+}
+
+/// Encode a preset secret for disk: blank stays blank, everything else is
+/// DPAPI-protected and hex-encoded behind `enc:v1:`.
+fn encrypt_secret_field(plain: &str) -> Option<String> {
+    let trimmed = plain.trim();
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    dpapi_protect(trimmed.as_bytes())
+        .map(|blob| format!("{}{}", SECRET_PREFIX, hex_encode(&blob)))
+}
+
+/// Decode a preset secret read from disk. Legacy plaintext values pass
+/// through unchanged (and are re-encrypted on the next save); prefixed values
+/// must decrypt, otherwise None.
+fn decrypt_secret_field(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return Some(String::new());
+    }
+    let Some(hex) = raw.strip_prefix(SECRET_PREFIX) else {
+        return Some(raw.to_string());
+    };
+    let blob = hex_decode(hex)?;
+    let plain = dpapi_unprotect(&blob)?;
+    String::from_utf8(plain).ok()
+}
 
 fn default_preset_backend() -> String {
     "drive".to_string()
@@ -476,39 +663,111 @@ fn legacy_presets_path() -> PathBuf {
     base_dir().join(LEGACY_PRESETS_FILE)
 }
 
-fn parse_presets(text: &str) -> Vec<OAuthPreset> {
-    let mut presets = serde_json::from_str::<PresetFile>(text)
+struct ParsedPresets {
+    presets: Vec<OAuthPreset>,
+    had_plaintext: bool,
+    decrypt_failures: usize,
+}
+
+/// Parse the presets file, decrypting `enc:v1:` client secrets and flagging
+/// legacy plaintext values for rewrite. Undecryptable secrets become empty.
+fn parse_presets_report(text: &str) -> ParsedPresets {
+    let stored = serde_json::from_str::<PresetFile>(text)
         .map(|f| f.presets)
         .unwrap_or_default();
-    for p in &mut presets {
+    let mut presets = Vec::with_capacity(stored.len());
+    let mut had_plaintext = false;
+    let mut decrypt_failures = 0usize;
+    for mut p in stored {
         if p.backend.trim().is_empty() {
             p.backend = default_preset_backend();
         }
+        if p.client_secret.is_empty() {
+            // Nothing stored for this preset.
+        } else if p.client_secret.starts_with(SECRET_PREFIX) {
+            match decrypt_secret_field(&p.client_secret) {
+                Some(plain) => p.client_secret = plain,
+                None => {
+                    p.client_secret = String::new();
+                    decrypt_failures += 1;
+                }
+            }
+        } else {
+            had_plaintext = true;
+        }
+        presets.push(p);
     }
-    presets
+    ParsedPresets {
+        presets,
+        had_plaintext,
+        decrypt_failures,
+    }
+}
+
+#[cfg(test)]
+fn parse_presets(text: &str) -> Vec<OAuthPreset> {
+    parse_presets_report(text).presets
+}
+
+fn report_preset_decrypt_failures(count: usize) {
+    if count > 0 {
+        log_lines(
+            "presets: warning",
+            &[format!(
+                "Could not decrypt {} preset client secret(s); re-enter them.",
+                count
+            )],
+        );
+    }
 }
 
 // Missing or unreadable file is a normal empty state; load never creates it.
-// Legacy gdrive_oauth_presets.json is read once and migrated to the new file.
+// Legacy plaintext secrets are rewritten encrypted on load, and the legacy
+// gdrive_oauth_presets.json is migrated once and then removed.
 fn load_presets() -> Vec<OAuthPreset> {
     if let Ok(text) = fs::read_to_string(presets_path()) {
-        return parse_presets(&text);
+        let report = parse_presets_report(&text);
+        report_preset_decrypt_failures(report.decrypt_failures);
+        if report.had_plaintext {
+            let _ = save_presets(&report.presets);
+        }
+        return report.presets;
     }
     match fs::read_to_string(legacy_presets_path()) {
         Ok(text) => {
-            let presets = parse_presets(&text);
-            let _ = save_presets(&presets);
+            let report = parse_presets_report(&text);
+            report_preset_decrypt_failures(report.decrypt_failures);
+            let presets = report.presets;
+            if save_presets(&presets).is_ok() {
+                let _ = fs::remove_file(legacy_presets_path());
+            }
             presets
         }
         Err(_) => Vec::new(),
     }
 }
 
+/// Serialize presets for disk with every non-empty `client_secret` encrypted.
+/// `client_id` stays plaintext (it is not a secret).
+fn serialize_presets(presets: &[OAuthPreset]) -> Result<String, String> {
+    let mut on_disk = Vec::with_capacity(presets.len());
+    for p in presets {
+        let secret = encrypt_secret_field(&p.client_secret)
+            .ok_or_else(|| "Could not encrypt client secret.".to_string())?;
+        on_disk.push(OAuthPreset {
+            name: p.name.clone(),
+            backend: p.backend.clone(),
+            client_id: p.client_id.clone(),
+            client_secret: secret,
+        });
+    }
+    let file = PresetFile { presets: on_disk };
+    serde_json::to_string_pretty(&file).map_err(|e| e.to_string())
+}
+
 fn save_presets(presets: &[OAuthPreset]) -> io::Result<()> {
-    let file = PresetFile {
-        presets: presets.to_vec(),
-    };
-    let text = serde_json::to_string_pretty(&file)
+    // Fail closed: never write the file if a secret could not be encrypted.
+    let text = serialize_presets(presets)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let final_path = presets_path();
     let tmp_path = final_path.with_file_name(format!("{}.tmp", PRESETS_FILE));
@@ -1271,9 +1530,70 @@ fn stop_mount(cfg: &Config, remote: &str) -> Result<String, String> {
 
 // Tray Close / no-tray window close cleanup: stop only this config's managed mounts,
 // then align each task's enabled state with cfg.enabled without saving config.
+const SHUTDOWN_POLL_STEP: Duration = Duration::from_millis(30);
+const SHUTDOWN_KILL_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_LETTER_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Kill each PID with `taskkill /F`, logging the same messages as before.
+/// Returns true when at least one taskkill succeeded.
+fn kill_rclone_targets(targets: &BTreeSet<u32>, suffix: &str, lines: &mut Vec<String>) -> bool {
+    let mut killed = false;
+    for pid in targets {
+        match run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]) {
+            Ok(o) if o.status.success() => {
+                lines.push(format!("killed PID {}{}", pid, suffix));
+                killed = true;
+            }
+            Ok(o) => lines.push(format!(
+                "taskkill PID {} failed{}: {}",
+                pid,
+                suffix,
+                combined_output(&o)
+            )),
+            Err(e) => lines.push(format!(
+                "taskkill PID {} spawn error{}: {}",
+                pid, suffix, e
+            )),
+        }
+    }
+    killed
+}
+
+/// Wait until none of `targets` is present in a Toolhelp snapshot (no child
+/// process), polling every `SHUTDOWN_POLL_STEP` up to `SHUTDOWN_KILL_TIMEOUT`.
+fn wait_rclone_targets_gone(targets: &BTreeSet<u32>, wait_label: &str, lines: &mut Vec<String>) {
+    if targets.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + SHUTDOWN_KILL_TIMEOUT;
+    loop {
+        let alive = rclone_pids();
+        let remaining: Vec<u32> = targets
+            .iter()
+            .copied()
+            .filter(|p| alive.contains(p))
+            .collect();
+        if remaining.is_empty() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            lines.push(format!(
+                "still running after {}: {:?}",
+                wait_label, remaining
+            ));
+            return;
+        }
+        std::thread::sleep(SHUTDOWN_POLL_STEP);
+    }
+}
+
 fn shutdown_managed_mounts() -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let cfg = load_config();
+    let had_managed_letters = cfg
+        .accounts
+        .iter()
+        .any(|acc| drive_letter_present(&acc.drive_letter) == Some(true));
 
     for acc in &cfg.accounts {
         let task = acc.task_name();
@@ -1288,155 +1608,69 @@ fn shutdown_managed_mounts() -> Vec<String> {
         }
     }
 
-    let mounts = list_rclone_mounts();
-    let mut targets: BTreeSet<u32> = BTreeSet::new();
-    for acc in &cfg.accounts {
-        for pid in pids_for_remote(&mounts, &acc.remote) {
-            targets.insert(pid);
-        }
-    }
-    for pid in &targets {
-        match run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]) {
-            Ok(o) if o.status.success() => lines.push(format!("killed PID {}", pid)),
-            Ok(o) => lines.push(format!(
-                "taskkill PID {} failed: {}",
-                pid,
-                combined_output(&o)
-            )),
-            Err(e) => lines.push(format!("taskkill PID {} spawn error: {}", pid, e)),
-        }
-    }
-    if !targets.is_empty() {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let alive = rclone_pids();
-            let remaining: Vec<u32> = targets
-                .iter()
-                .copied()
-                .filter(|p| alive.contains(p))
-                .collect();
-            if remaining.is_empty() {
-                break;
+    // Fast path: no rclone process means no managed mount to kill. Skip the
+    // PowerShell mount list, taskkill and wait loops entirely.
+    let mut matched_targets: BTreeSet<u32> = BTreeSet::new();
+    if !rclone_pids().is_empty() {
+        let mounts = list_rclone_mounts();
+        for acc in &cfg.accounts {
+            for pid in pids_for_remote(&mounts, &acc.remote) {
+                matched_targets.insert(pid);
             }
-            if Instant::now() >= deadline {
-                lines.push(format!("still running after first wait: {:?}", remaining));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(150));
         }
-    }
+        let first_targets = matched_targets.clone();
+        let killed = kill_rclone_targets(&first_targets, "", &mut lines);
+        wait_rclone_targets_gone(&first_targets, "first wait", &mut lines);
 
-    // Second pass catches an rclone process that surfaced while a Start was in flight.
-    std::thread::sleep(Duration::from_millis(250));
-    let mounts2 = list_rclone_mounts();
-    let mut targets2: BTreeSet<u32> = BTreeSet::new();
-    for acc in &cfg.accounts {
-        for pid in pids_for_remote(&mounts2, &acc.remote) {
-            targets2.insert(pid);
-        }
-    }
-    for pid in &targets2 {
-        match run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]) {
-            Ok(o) if o.status.success() => lines.push(format!("killed PID {} (second pass)", pid)),
-            Ok(o) => lines.push(format!(
-                "taskkill PID {} failed (second pass): {}",
-                pid,
-                combined_output(&o)
-            )),
-            Err(e) => lines.push(format!("taskkill PID {} spawn error (second pass): {}", pid, e)),
-        }
-    }
-    if !targets2.is_empty() {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let alive = rclone_pids();
-            let remaining: Vec<u32> = targets2
-                .iter()
-                .copied()
-                .filter(|p| alive.contains(p))
-                .collect();
-            if remaining.is_empty() {
-                break;
+        // Final /End pass: an in-flight /Run can start a new helper/rclone while
+        // shutdown is running; /End ends the task and its child tree.
+        for acc in &cfg.accounts {
+            let task = acc.task_name();
+            match run_hidden("schtasks", &["/End", "/TN", &task]) {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => lines.push(format!(
+                    "task '{}' final /End failed: {}",
+                    task,
+                    combined_output(&o)
+                )),
+                Err(e) => lines.push(format!("task '{}' final /End spawn error: {}", task, e)),
             }
-            if Instant::now() >= deadline {
-                lines.push(format!("still running after second wait: {:?}", remaining));
-                break;
+        }
+
+        // At most one re-list after a kill: catches an rclone that surfaced
+        // around the final /End. The death check uses the cheap PID snapshot.
+        if killed {
+            let mounts2 = list_rclone_mounts();
+            let mut post_targets: BTreeSet<u32> = BTreeSet::new();
+            for acc in &cfg.accounts {
+                for pid in pids_for_remote(&mounts2, &acc.remote) {
+                    post_targets.insert(pid);
+                }
             }
-            std::thread::sleep(Duration::from_millis(100));
+            kill_rclone_targets(&post_targets, " (second pass)", &mut lines);
+            matched_targets.extend(post_targets);
         }
+        wait_rclone_targets_gone(&matched_targets, "final wait", &mut lines);
     }
-    // Final pass: an in-flight /Run can start a new helper/rclone after the second check.
-    for acc in &cfg.accounts {
-        let task = acc.task_name();
-        match run_hidden("schtasks", &["/End", "/TN", &task]) {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => lines.push(format!(
-                "task '{}' final /End failed: {}",
-                task,
-                combined_output(&o)
-            )),
-            Err(e) => lines.push(format!("task '{}' final /End spawn error: {}", task, e)),
-        }
-    }
-    std::thread::sleep(Duration::from_millis(150));
-    let mounts3 = list_rclone_mounts();
-    let mut targets3: BTreeSet<u32> = BTreeSet::new();
-    for acc in &cfg.accounts {
-        for pid in pids_for_remote(&mounts3, &acc.remote) {
-            targets3.insert(pid);
-        }
-    }
-    for pid in &targets3 {
-        match run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]) {
-            Ok(o) if o.status.success() => {
-                lines.push(format!("killed PID {} (final pass)", pid))
-            }
-            Ok(o) => lines.push(format!(
-                "taskkill PID {} failed (final pass): {}",
-                pid,
-                combined_output(&o)
-            )),
-            Err(e) => lines.push(format!(
-                "taskkill PID {} spawn error (final pass): {}",
-                pid, e
-            )),
-        }
-    }
-    if !targets3.is_empty() {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let alive = rclone_pids();
-            let remaining: Vec<u32> = targets3
-                .iter()
-                .copied()
-                .filter(|p| alive.contains(p))
-                .collect();
-            if remaining.is_empty() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                lines.push(format!("still running after final wait: {:?}", remaining));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-    if targets.is_empty() && targets2.is_empty() && targets3.is_empty() {
+    if matched_targets.is_empty() {
         lines.push("no managed rclone mounts running".to_string());
     }
 
-    // Wait briefly for managed mount letters to disappear, then tell Explorer that
-    // absent drives were removed so stale drive tiles are dropped before exit.
-    let letter_deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let any_present = cfg
-            .accounts
-            .iter()
-            .any(|acc| drive_letter_present(&acc.drive_letter) == Some(true));
-        if !any_present || Instant::now() >= letter_deadline {
-            break;
+    // Wait briefly for managed mount letters to disappear (only if one was
+    // present when shutdown started), then tell Explorer that absent drives
+    // were removed so stale drive tiles are dropped before exit.
+    if had_managed_letters {
+        let letter_deadline = Instant::now() + SHUTDOWN_LETTER_TIMEOUT;
+        while Instant::now() < letter_deadline {
+            let any_present = cfg
+                .accounts
+                .iter()
+                .any(|acc| drive_letter_present(&acc.drive_letter) == Some(true));
+            if !any_present {
+                break;
+            }
+            std::thread::sleep(SHUTDOWN_POLL_STEP);
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
     let mut seen_letters: BTreeSet<u32> = BTreeSet::new();
     for acc in &cfg.accounts {
@@ -1530,15 +1764,34 @@ fn spawn_oauth(program: &str, args: &[String], log_path: &Path) -> io::Result<(C
     Ok((child, stdin))
 }
 
-fn last_log_line(path: &Path) -> String {
-    let text = fs::read_to_string(path).unwrap_or_default();
-    let line = text
-        .lines()
-        .rev()
-        .map(|l| l.trim())
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    line.chars().take(200).collect()
+/// Delete leftover OAuth sign-in logs. rclone writes tokens and client
+/// credentials into these while a sign-in runs, so they must not persist.
+fn scrub_stale_oauth_logs(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with("oauth_") && name.ends_with(".log") && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Last `max_bytes` of a log file as lossy UTF-8. rclone can emit a lot of
+/// noise around a fatal error, so the whole tail is scanned instead of one line.
+fn read_log_tail(path: &Path, max_bytes: usize) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(max_bytes);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
 }
 
 fn first_signin_url(text: &str) -> Option<String> {
@@ -1727,6 +1980,11 @@ fn tray_present(ctx: &egui::Context, hwnd_slot: &AtomicIsize, present_requested:
     ctx.request_repaint();
 }
 
+/// Window X hides to the tray only when a tray exists and close-to-tray is enabled.
+fn should_hide_to_tray(tray_present: bool, disable_close_to_tray: bool) -> bool {
+    tray_present && !disable_close_to_tray
+}
+
 fn begin_tray_shutdown(
     closing: &Arc<AtomicBool>,
     oauth_pid: &Arc<AtomicU32>,
@@ -1737,26 +1995,26 @@ fn begin_tray_shutdown(
     }
     log_lines(tag, &[]);
     let pid = oauth_pid.swap(0, Ordering::SeqCst);
-    if pid != 0 {
-        match run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]) {
-            Ok(o) if o.status.success() => {
-                log_lines("tray: oauth", &[format!("killed OAuth PID {}", pid)])
-            }
-            Ok(o) => log_lines(
-                "tray: oauth",
-                &[format!(
-                    "taskkill OAuth PID {} failed: {}",
-                    pid,
-                    combined_output(&o)
-                )],
-            ),
-            Err(e) => log_lines(
-                "tray: oauth",
-                &[format!("taskkill OAuth PID {} spawn error: {}", pid, e)],
-            ),
-        }
-    }
     std::thread::spawn(move || {
+        if pid != 0 {
+            match run_hidden("taskkill", &["/PID", &pid.to_string(), "/F"]) {
+                Ok(o) if o.status.success() => {
+                    log_lines("tray: oauth", &[format!("killed OAuth PID {}", pid)])
+                }
+                Ok(o) => log_lines(
+                    "tray: oauth",
+                    &[format!(
+                        "taskkill OAuth PID {} failed: {}",
+                        pid,
+                        combined_output(&o)
+                    )],
+                ),
+                Err(e) => log_lines(
+                    "tray: oauth",
+                    &[format!("taskkill OAuth PID {} spawn error: {}", pid, e)],
+                ),
+            }
+        }
         let lines = shutdown_managed_mounts();
         log_lines("tray: shutdown", &lines);
         std::process::exit(0);
@@ -1791,6 +2049,8 @@ fn main() -> eframe::Result<()> {
         let code = run_mount_helper(&args[1..]);
         std::process::exit(code);
     }
+    // OAuth logs hold tokens while a sign-in runs; remove any left by a crash.
+    scrub_stale_oauth_logs(&base_dir());
     if let Some(first) = args.first() {
         let cmd = first.to_ascii_lowercase();
         if matches!(cmd.as_str(), "--status" | "--on" | "--off" | "--sync") {
@@ -1877,6 +2137,14 @@ struct EditForm {
     remote: String,
     letter: String,
     volume: String,
+    is_oauth: bool,
+    client_id: String,
+    client_id_edited: bool,
+    existing_client_id: Option<String>,
+    client_secret: String,
+    has_stored_secret: bool,
+    client_loading: bool,
+    client_load_err: Option<String>,
     error: String,
     invalid_field: Option<String>,
 }
@@ -1924,7 +2192,6 @@ struct OAuthFlow {
     child: Child,
     stdin: Option<ChildStdin>,
     log_path: PathBuf,
-    log_name: String,
     note: String,
 }
 
@@ -1943,6 +2210,13 @@ enum Job {
     Remove { idx: usize, acc: Account },
     Sync { cfg: Config, ctx: SyncCtx },
     AddPrecheck { form: AddForm, v: ValidAdd, rclone_path: Option<String> },
+    LoadClient { idx: usize, remote: String, rclone_path: Option<String> },
+    UpdateClient {
+        form: EditForm,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+        rclone_path: Option<String>,
+    },
 }
 
 enum PrecheckOutcome {
@@ -1992,6 +2266,15 @@ enum JobOutcome {
         rclone: Option<String>,
         outcome: PrecheckOutcome,
         mounts: Vec<(u32, String)>,
+    },
+    ClientLoaded {
+        idx: usize,
+        remote: String,
+        result: Result<Option<(Option<String>, bool)>, String>,
+    },
+    ClientUpdated {
+        form: EditForm,
+        result: Result<bool, String>,
     },
 }
 
@@ -2075,6 +2358,7 @@ fn worker_loop(
                     version: CONFIG_VERSION,
                     accounts: vec![acc.clone()],
                     rclone_path: rclone,
+                    disable_close_to_tray: false,
                 };
                 let result = start_mount(&wcfg, &acc.remote, Some(cancel.as_ref()));
                 let mounts = list_rclone_mounts();
@@ -2091,6 +2375,7 @@ fn worker_loop(
                     version: CONFIG_VERSION,
                     accounts: vec![acc.clone()],
                     rclone_path: None,
+                    disable_close_to_tray: false,
                 };
                 let result = stop_mount(&wcfg, &acc.remote);
                 let mounts = list_rclone_mounts();
@@ -2107,6 +2392,7 @@ fn worker_loop(
                     version: CONFIG_VERSION,
                     accounts: vec![acc.clone()],
                     rclone_path: None,
+                    disable_close_to_tray: false,
                 };
                 let stop_err = stop_mount(&wcfg, &acc.remote).err();
                 if stop_err.is_some() {
@@ -2136,6 +2422,7 @@ fn worker_loop(
                     version: CONFIG_VERSION,
                     accounts: Vec::new(),
                     rclone_path,
+                    disable_close_to_tray: false,
                 };
                 let rclone = wcfg
                     .rclone_path
@@ -2165,6 +2452,79 @@ fn worker_loop(
                     outcome,
                     mounts,
                 }));
+                wake.request_repaint();
+            }
+            Job::LoadClient { idx, remote, rclone_path } => {
+                let wcfg = Config {
+                    version: CONFIG_VERSION,
+                    accounts: Vec::new(),
+                    rclone_path,
+                    disable_close_to_tray: false,
+                };
+                let rclone = wcfg
+                    .rclone_path
+                    .clone()
+                    .filter(|p| Path::new(p).is_file())
+                    .or_else(|| resolve_rclone(&wcfg));
+                let result = match rclone {
+                    Some(rclone) => match run_hidden(
+                        &rclone,
+                        &["config", "dump", "--ask-password=false"],
+                    ) {
+                        Ok(o) if o.status.success() => {
+                            let dump_text = String::from_utf8_lossy(&o.stdout);
+                            dump_remote_client_id(&dump_text, &remote)
+                        }
+                        Ok(o) => {
+                            let last = last_nonempty_line(&output_text(&o));
+                            Err(if last.is_empty() {
+                                "Could not read rclone config.".to_string()
+                            } else {
+                                format!("Could not read rclone config: {}", last)
+                            })
+                        }
+                        Err(e) => Err(format!("Could not run rclone: {}", e)),
+                    },
+                    None => Err(
+                        "rclone.exe not found on PATH or in the usual install folders.".to_string(),
+                    ),
+                };
+                let _ = done_tx.send(WorkerMsg::Done(JobOutcome::ClientLoaded {
+                    idx,
+                    remote,
+                    result,
+                }));
+                wake.request_repaint();
+            }
+            Job::UpdateClient {
+                form,
+                client_id,
+                client_secret,
+                rclone_path,
+            } => {
+                let wcfg = Config {
+                    version: CONFIG_VERSION,
+                    accounts: Vec::new(),
+                    rclone_path,
+                    disable_close_to_tray: false,
+                };
+                let rclone = wcfg
+                    .rclone_path
+                    .clone()
+                    .filter(|p| Path::new(p).is_file())
+                    .or_else(|| resolve_rclone(&wcfg));
+                let result = match rclone {
+                    Some(rclone) => update_oauth_client(
+                        &rclone,
+                        &form.remote,
+                        client_id.as_deref(),
+                        client_secret.as_deref(),
+                    ),
+                    None => Err(
+                        "rclone.exe not found on PATH or in the usual install folders.".to_string(),
+                    ),
+                };
+                let _ = done_tx.send(WorkerMsg::Done(JobOutcome::ClientUpdated { form, result }));
                 wake.request_repaint();
             }
         }
@@ -2760,6 +3120,22 @@ fn validate_add(cfg: &Config, f: &AddForm) -> Result<ValidAdd, (String, Option<S
             .unwrap_or_else(|| "Endpoint".to_string());
         return Err((format!("Required: {}", label), Some("endpoint".to_string())));
     }
+    // rclone's shared Google Drive client is retired; a blank pair fails at
+    // token exchange, so require the user's own OAuth client up front.
+    if entry.backend.eq_ignore_ascii_case("drive") {
+        if eff_value("client_id").is_empty() {
+            return Err((
+                "Enter your Google OAuth Client ID.".to_string(),
+                Some("client_id".to_string()),
+            ));
+        }
+        if eff_value("client_secret").is_empty() {
+            return Err((
+                "Enter your Google OAuth Client secret.".to_string(),
+                Some("client_secret".to_string()),
+            ));
+        }
+    }
     for field in &fields {
         if !field.required {
             continue;
@@ -2913,13 +3289,219 @@ fn build_create_args(
     args
 }
 
-fn sanitize_line(line: &str) -> String {
+fn strip_control(line: &str) -> String {
     line.chars()
         .filter(|c| !c.is_control())
         .collect::<String>()
         .trim()
+        .to_string()
+}
+
+fn sanitize_line(line: &str) -> String {
+    strip_control(line).chars().take(200).collect()
+}
+
+/// Output lines longer than this are only useful for tokens/log blobs.
+const ERROR_LINE_MAX_CHARS: usize = 200;
+/// OAuth rclone logs can carry a lot of noise around the fatal line.
+const ERROR_TAIL_MAX_BYTES: usize = 65_536;
+/// Unbroken base64/hex-ish runs at least this long are treated as tokens.
+const LONG_RUN_LIMIT: usize = 40;
+
+const SENSITIVE_KEYS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "password",
+    "id_token",
+    "token",
+];
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn is_value_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'&' | b'"' | b'\'' | b'}' | b']' | b')')
+}
+
+/// Length of the key inside a quoted `"key"` starting at `start`, when that
+/// key is one of the sensitive ones.
+fn quoted_sensitive_key(bytes: &[u8], start: usize) -> Option<usize> {
+    let content_start = start + 1;
+    let mut end = content_start;
+    while end < bytes.len() && bytes[end] != b'"' {
+        if end - content_start > 32 {
+            return None;
+        }
+        end += 1;
+    }
+    if end >= bytes.len() {
+        return None;
+    }
+    let key = &bytes[content_start..end];
+    SENSITIVE_KEYS
+        .iter()
+        .find(|k| key.eq_ignore_ascii_case(k.as_bytes()))
+        .map(|_| end - content_start)
+}
+
+/// Index of the sensitive key starting at `pos`, when `pos` begins a word.
+fn sensitive_key_at(bytes: &[u8], pos: usize) -> Option<usize> {
+    if pos > 0 && is_ident_byte(bytes[pos - 1]) {
+        return None;
+    }
+    for (idx, key) in SENSITIVE_KEYS.iter().enumerate() {
+        let k = key.as_bytes();
+        if pos + k.len() <= bytes.len()
+            && bytes[pos..pos + k.len()].eq_ignore_ascii_case(k)
+            && (pos + k.len() == bytes.len() || !is_ident_byte(bytes[pos + k.len()]))
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Replace the values of sensitive `"key":"value"` / `key=value` pairs with
+/// `[redacted]`, keeping keys and surrounding diagnostics.
+fn redact_key_assignments(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if let Some(key_len) = quoted_sensitive_key(bytes, i) {
+                let mut k = i + 1 + key_len + 1;
+                while k < bytes.len() && bytes[k] == b' ' {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b':' {
+                    k += 1;
+                    while k < bytes.len() && bytes[k] == b' ' {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b'"' {
+                        if let Some(rel) = bytes[k + 1..].iter().position(|&b| b == b'"') {
+                            let value_end = k + 1 + rel;
+                            out.push_str(&line[cursor..k]);
+                            out.push_str("\"[redacted]\"");
+                            cursor = value_end + 1;
+                            i = cursor;
+                            continue;
+                        }
+                    } else if k < bytes.len() && !is_value_delim(bytes[k]) {
+                        let mut v = k;
+                        while v < bytes.len() && !is_value_delim(bytes[v]) {
+                            v += 1;
+                        }
+                        out.push_str(&line[cursor..k]);
+                        out.push_str("[redacted]");
+                        cursor = v;
+                        i = v;
+                        continue;
+                    }
+                }
+            }
+        }
+        if is_ident_byte(bytes[i]) {
+            if let Some(key_idx) = sensitive_key_at(bytes, i) {
+                let mut k = i + SENSITIVE_KEYS[key_idx].len();
+                while k < bytes.len() && bytes[k] == b' ' {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'=' {
+                    k += 1;
+                    while k < bytes.len() && bytes[k] == b' ' {
+                        k += 1;
+                    }
+                    if k < bytes.len() && !is_value_delim(bytes[k]) {
+                        let mut v = k;
+                        while v < bytes.len() && !is_value_delim(bytes[v]) {
+                            v += 1;
+                        }
+                        out.push_str(&line[cursor..k]);
+                        out.push_str("[redacted]");
+                        cursor = v;
+                        i = v;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&line[cursor..]);
+    out
+}
+
+fn is_run_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'=')
+}
+
+/// Replace any unbroken `[A-Za-z0-9_\-\.=]` run of `LONG_RUN_LIMIT`+ bytes
+/// (raw OAuth tokens, base64 blobs) with `[redacted]`.
+fn redact_long_runs(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_run_byte(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_run_byte(bytes[i]) {
+                i += 1;
+            }
+            if i - start >= LONG_RUN_LIMIT {
+                out.push_str(&input[cursor..start]);
+                out.push_str("[redacted]");
+                cursor = i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// Scrub credential material (sensitive key values and long token-like runs)
+/// from a log line while keeping the diagnostic text.
+fn redact_credentials(line: &str) -> String {
+    redact_long_runs(&redact_key_assignments(line))
+}
+
+/// Pick the most useful error line from rclone output/log text and redact any
+/// credential material in it. Preference order: last `Fatal error:` line, then
+/// the last line mentioning an error/failure, then the last non-empty line.
+fn credential_free_error_line(text: &str) -> String {
+    let mut fatal: Option<String> = None;
+    let mut errish: Option<String> = None;
+    let mut last: Option<String> = None;
+    for raw in text.lines().rev() {
+        let cleaned = strip_control(raw);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let low = cleaned.to_ascii_lowercase();
+        if fatal.is_none() && low.starts_with("fatal error:") {
+            fatal = Some(cleaned.clone());
+        }
+        if errish.is_none() && (low.contains("error") || low.contains("failed")) {
+            errish = Some(cleaned.clone());
+        }
+        if last.is_none() {
+            last = Some(cleaned);
+        }
+        if fatal.is_some() {
+            break;
+        }
+    }
+    let chosen = fatal.or(errish).or(last).unwrap_or_default();
+    redact_credentials(&chosen)
         .chars()
-        .take(200)
+        .take(ERROR_LINE_MAX_CHARS)
         .collect()
 }
 
@@ -2931,8 +3513,137 @@ fn last_nonempty_line(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Trimmed non-empty `client_id` / `client_secret` values from an Add/Edit
+/// form's dynamic field list.
+fn oauth_creds_from_values(values: &[(String, String)]) -> (Option<String>, Option<String>) {
+    let find = |key: &str| -> Option<String> {
+        values
+            .iter()
+            .find(|(k, _)| k.trim() == key)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    (find("client_id"), find("client_secret"))
+}
+
+/// Build `rclone config update` arguments for a remote's OAuth client.
+/// Returns None when there is nothing to change. Keys are omitted when blank.
+fn build_update_client_args(
+    remote: &str,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+) -> Option<Vec<String>> {
+    let id = client_id.map(str::trim).filter(|s| !s.is_empty());
+    let secret = client_secret.map(str::trim).filter(|s| !s.is_empty());
+    if id.is_none() && secret.is_none() {
+        return None;
+    }
+    let mut args = vec![
+        "config".to_string(),
+        "update".to_string(),
+        remote.trim().to_string(),
+    ];
+    if let Some(id) = id {
+        args.push("client_id".to_string());
+        args.push(id.to_string());
+    }
+    if let Some(secret) = secret {
+        args.push("client_secret".to_string());
+        args.push(secret.to_string());
+    }
+    args.push("config_refresh_token".to_string());
+    args.push("false".to_string());
+    args.push("--non-interactive".to_string());
+    args.push("--ask-password=false".to_string());
+    Some(args)
+}
+
+/// rclone's interactive config prompts are JSON objects with `"State"` and
+/// `"Option"` keys. Seeing one on stdout means `config update` asked a question.
+fn looks_like_question_json(stdout: &str) -> bool {
+    stdout.contains("\"State\"") && stdout.contains("\"Option\"")
+}
+
+/// Push new OAuth client credentials into rclone's config for `remote`.
+/// Returns Ok(false) when there is nothing to update, Ok(true) on success.
+fn update_oauth_client(
+    rclone: &str,
+    remote: &str,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+) -> Result<bool, String> {
+    let Some(args) = build_update_client_args(remote, client_id, client_secret) else {
+        return Ok(false);
+    };
+    let out = run_hidden_owned(rclone, &args)
+        .map_err(|e| format!("Could not run rclone: {}", e))?;
+    if !out.status.success() {
+        let detail = credential_free_error_line(&output_text(&out));
+        let detail = if detail.is_empty() {
+            format!(
+                "rclone exited with code {}",
+                out.status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
+            )
+        } else {
+            detail
+        };
+        return Err(detail);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if looks_like_question_json(&stdout) {
+        return Err("rclone requested interactive input".to_string());
+    }
+    Ok(true)
+}
+
+/// Trimmed OAuth client edit resolved from the Edit dialog. Both None means
+/// no credential change.
+#[derive(Debug, PartialEq, Eq)]
+struct ClientEdit {
+    client_id: Option<String>,
+    client_secret: Option<String>,
+}
+
+/// Validate the OAuth client ID / secret typed into the Edit dialog.
+/// The secret must be re-entered alongside any new Client ID.
+fn resolve_client_edit(
+    existing_id: Option<&str>,
+    raw_id: &str,
+    raw_secret: &str,
+) -> Result<ClientEdit, (String, Option<String>)> {
+    let id = raw_id.trim();
+    let secret = raw_secret.trim();
+    if id.chars().any(|c| c.is_control()) {
+        return Err((
+            "Client ID may not contain control characters.".to_string(),
+            Some("client_id".to_string()),
+        ));
+    }
+    if secret.chars().any(|c| c.is_control()) {
+        return Err((
+            "Client secret may not contain control characters.".to_string(),
+            Some("client_secret".to_string()),
+        ));
+    }
+    let id_changed = !id.is_empty() && existing_id.map(|e| e != id).unwrap_or(true);
+    if id_changed && secret.is_empty() {
+        return Err((
+            "Enter the matching Client secret for the new Client ID.".to_string(),
+            Some("client_secret".to_string()),
+        ));
+    }
+    Ok(ClientEdit {
+        client_id: id_changed.then(|| id.to_string()),
+        client_secret: (!secret.is_empty()).then(|| secret.to_string()),
+    })
+}
+
 /// Parse `rclone config dump` JSON just enough to find a remote's type.
-/// Remote names compare case-insensitively; never expose the rest of the dump.
+/// Remote names compare exactly (rclone config sections are case-sensitive);
+/// never expose the rest of the dump.
 fn dump_remote_type(dump: &str, remote: &str) -> Result<Option<String>, String> {
     let val: serde_json::Value = serde_json::from_str(dump.trim())
         .map_err(|_| "Could not parse rclone config dump.".to_string())?;
@@ -2940,13 +3651,44 @@ fn dump_remote_type(dump: &str, remote: &str) -> Result<Option<String>, String> 
         .as_object()
         .ok_or_else(|| "Could not parse rclone config dump.".to_string())?;
     for (name, section) in obj {
-        if name.eq_ignore_ascii_case(remote.trim()) {
+        if name == remote.trim() {
             let ty = section
                 .get("type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
             return Ok(Some(ty));
+        }
+    }
+    Ok(None)
+}
+
+/// Parse `rclone config dump` JSON to read a remote's OAuth client settings.
+/// Remote names compare exactly. Returns `(client_id, has_nonempty_client_secret)`;
+/// the secret value is never returned or logged.
+fn dump_remote_client_id(
+    dump: &str,
+    remote: &str,
+) -> Result<Option<(Option<String>, bool)>, String> {
+    let val: serde_json::Value = serde_json::from_str(dump.trim())
+        .map_err(|_| "Could not parse rclone config dump.".to_string())?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "Could not parse rclone config dump.".to_string())?;
+    for (name, section) in obj {
+        if name == remote.trim() {
+            let id = section
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let has_secret = section
+                .get("client_secret")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            return Ok(Some((id, has_secret)));
         }
     }
     Ok(None)
@@ -3014,6 +3756,18 @@ fn run_add_precheck(rclone: &str, v: &ValidAdd) -> PrecheckOutcome {
                     task_err: current_task_disabled_err(&acc, rclone),
                 }
             } else {
+                let (client_id, client_secret) = oauth_creds_from_values(&v.values);
+                if let Err(e) = update_oauth_client(
+                    rclone,
+                    &v.remote,
+                    client_id.as_deref(),
+                    client_secret.as_deref(),
+                ) {
+                    return PrecheckOutcome::Failed(format!(
+                        "Could not update OAuth client: {}",
+                        e
+                    ));
+                }
                 PrecheckOutcome::NeedsReconnect
             }
         } else if ok {
@@ -3517,6 +4271,61 @@ impl App {
                     }
                 }
             }
+            JobOutcome::ClientLoaded { idx, remote, result } => {
+                if let Some(form) = self.edit_form.as_mut() {
+                    if form.idx == idx && form.remote == remote {
+                        form.client_loading = false;
+                        match result {
+                            Ok(info) => {
+                                let (id, has_secret) = info.unwrap_or((None, false));
+                                form.existing_client_id = id.clone();
+                                form.has_stored_secret = has_secret;
+                                if !form.client_id_edited {
+                                    form.client_id = id.unwrap_or_default();
+                                }
+                                form.client_load_err = None;
+                            }
+                            Err(e) => {
+                                form.client_load_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+            JobOutcome::ClientUpdated { form, result } => match result {
+                Err(msg) => {
+                    let mut f = form;
+                    f.error = msg;
+                    f.invalid_field = None;
+                    self.edit_form = Some(f);
+                }
+                Ok(_) => {
+                    let mut form = form;
+                    if !self.apply_edit_config(&mut form) {
+                        self.edit_form = Some(form);
+                        return;
+                    }
+                    let idx = form.idx;
+                    let remote = form.remote.clone();
+                    self.edit_form = None;
+                    let mounted = pid_for_remote(&self.mounts, &remote).is_some();
+                    self.start_reconnect(idx);
+                    if self.oauth.is_some() {
+                        let suffix = if mounted {
+                            " Turn the mount off and on again so the running mount picks up the new credentials."
+                        } else {
+                            ""
+                        };
+                        self.set_msg(
+                            true,
+                            format!(
+                                "Client credentials updated for '{}'; signing in...{}",
+                                remote, suffix
+                            ),
+                        );
+                    }
+                }
+            },
         }
     }
 
@@ -3530,8 +4339,7 @@ impl App {
         waiting_msg: String,
         form_on_err: Option<AddForm>,
     ) {
-        let log_name = format!("oauth_{}.log", remote);
-        let log_path = base_dir().join(&log_name);
+        let log_path = base_dir().join(format!("oauth_{}.log", remote));
         match spawn_oauth(rclone, &args, &log_path) {
             Ok((child, stdin)) => {
                 self.oauth_pid.store(child.id(), Ordering::SeqCst);
@@ -3542,7 +4350,6 @@ impl App {
                     child,
                     stdin: Some(stdin),
                     log_path,
-                    log_name,
                     note: String::new(),
                 });
                 self.set_msg(true, waiting_msg);
@@ -3595,6 +4402,7 @@ impl App {
         let mut cancel = false;
         let mut save_preset = false;
         let mut delete_preset = false;
+        let mut delete_any: Option<(String, String)> = None;
         let mut back = false;
         let mut pick: Option<usize> = None;
         let busy = self.busy.is_some();
@@ -4016,6 +4824,69 @@ impl App {
                                                 .color(UI_MUTED)
                                                 .size(11.0),
                                             );
+                                            ui.add_space(6.0);
+                                            if presets_all.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new("No saved presets.")
+                                                        .color(UI_MUTED)
+                                                        .size(11.0),
+                                                );
+                                            } else {
+                                                egui::CollapsingHeader::new(format!(
+                                                    "Saved presets ({})",
+                                                    presets_all.len()
+                                                ))
+                                                .id_salt("add_all_presets")
+                                                .default_open(true)
+                                                .show(ui, |ui| {
+                                                    egui::ScrollArea::vertical()
+                                                        .id_salt("add_all_presets_scroll")
+                                                        .max_height(120.0)
+                                                        .auto_shrink([false, true])
+                                                        .show(ui, |ui| {
+                                                            for p in &presets_all {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.label(
+                                                                        egui::RichText::new(
+                                                                            p.name.as_str(),
+                                                                        )
+                                                                        .color(UI_TEXT)
+                                                                        .strong()
+                                                                        .size(12.0),
+                                                                    );
+                                                                    ui.label(
+                                                                        egui::RichText::new(format!(
+                                                                            "· {}",
+                                                                            p.backend
+                                                                        ))
+                                                                        .color(UI_MUTED)
+                                                                        .size(11.0),
+                                                                    );
+                                                                    ui.with_layout(
+                                                                        egui::Layout::right_to_left(
+                                                                            egui::Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            if danger_button(
+                                                                                ui,
+                                                                                !busy,
+                                                                                "Delete",
+                                                                            )
+                                                                            .clicked()
+                                                                            {
+                                                                                delete_any = Some((
+                                                                                    p.backend
+                                                                                        .clone(),
+                                                                                    p.name.clone(),
+                                                                                ));
+                                                                            }
+                                                                        },
+                                                                    );
+                                                                });
+                                                            }
+                                                        });
+                                                });
+                                            }
                                         },
                                     );
                                 }
@@ -4072,6 +4943,11 @@ impl App {
         if delete_preset && !busy {
             self.delete_preset_from_form();
         }
+        if let Some((backend, name)) = delete_any {
+            if !busy {
+                self.delete_preset_any(&backend, &name);
+            }
+        }
         if submit && !busy {
             if let Some(form) = self.add_form.take() {
                 self.submit_add_form(form);
@@ -4117,6 +4993,59 @@ impl App {
         }
     }
 
+    /// Shared delete path: remove a saved preset for any backend and persist
+    /// the presets file. Used by the form's Delete button and the all-presets list.
+    fn delete_preset_saved(&mut self, backend: &str, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        let mut next = self.presets.clone();
+        if !remove_preset(&mut next, backend, name) {
+            return Err(format!("No preset named '{}'.", name));
+        }
+        save_presets(&next).map_err(|e| format!("Could not delete preset: {}", e))?;
+        self.presets = next;
+        Ok(())
+    }
+
+    /// Present the outcome of `delete_preset_saved`: clear a matching selection
+    /// on success, or surface the error in the form (banner if it is closed).
+    fn finish_preset_delete(&mut self, backend: &str, name: &str, res: Result<(), String>) {
+        let name = name.trim();
+        match res {
+            Ok(()) => {
+                let current_backend = self
+                    .add_form
+                    .as_ref()
+                    .and_then(|f| f.catalog_idx)
+                    .and_then(|i| providers::catalog_entries().get(i))
+                    .map(|e| e.backend.to_string());
+                if let Some(form) = self.add_form.as_mut() {
+                    form.error.clear();
+                    let same_backend = current_backend
+                        .as_deref()
+                        .map(|b| b.eq_ignore_ascii_case(backend))
+                        .unwrap_or(false);
+                    if same_backend && form.preset_name.trim().eq_ignore_ascii_case(name) {
+                        form.preset_name.clear();
+                    }
+                }
+                self.set_msg(true, format!("Preset '{}' deleted.", name));
+            }
+            Err(e) => {
+                if let Some(form) = self.add_form.as_mut() {
+                    form.error = e;
+                } else {
+                    self.set_msg(false, e);
+                }
+            }
+        }
+    }
+
+    /// Delete a saved preset for any backend (all-presets list).
+    fn delete_preset_any(&mut self, backend: &str, name: &str) {
+        let res = self.delete_preset_saved(backend, name);
+        self.finish_preset_delete(backend, name, res);
+    }
+
     fn delete_preset_from_form(&mut self) {
         let backend = match self
             .add_form
@@ -4127,25 +5056,12 @@ impl App {
             Some(e) => e.backend.to_string(),
             None => return,
         };
-        let Some(form) = self.add_form.as_mut() else {
-            return;
+        let name = match self.add_form.as_ref() {
+            Some(form) => form.preset_name.trim().to_string(),
+            None => return,
         };
-        let name = form.preset_name.trim().to_string();
-        let mut next = self.presets.clone();
-        if !remove_preset(&mut next, &backend, &name) {
-            form.error = format!("No preset named '{}'.", name);
-            return;
-        }
-        match save_presets(&next) {
-            Ok(()) => {
-                self.presets = next;
-                form.error.clear();
-                self.set_msg(true, format!("Preset '{}' deleted.", name));
-            }
-            Err(e) => {
-                form.error = format!("Could not delete preset: {}", e);
-            }
-        }
+        let res = self.delete_preset_saved(&backend, &name);
+        self.finish_preset_delete(&backend, &name, res);
     }
 
     fn submit_add_form(&mut self, form: AddForm) {
@@ -4186,22 +5102,42 @@ impl App {
         {
             return;
         }
-        let (remote, letter, volume) = {
+        let (remote, letter, volume, is_oauth) = {
             let acc = &self.cfg.accounts[idx];
             (
                 acc.remote.clone(),
                 acc.drive_letter.clone(),
                 acc.volume_name.clone(),
+                acc.auth.eq_ignore_ascii_case("oauth"),
             )
         };
         self.edit_form = Some(EditForm {
             idx,
-            remote,
+            remote: remote.clone(),
             letter,
             volume,
+            is_oauth,
+            client_id: String::new(),
+            client_id_edited: false,
+            existing_client_id: None,
+            client_secret: String::new(),
+            has_stored_secret: false,
+            client_loading: is_oauth,
+            client_load_err: None,
             error: String::new(),
             invalid_field: None,
         });
+        if is_oauth {
+            let rclone_path = self.cfg.rclone_path.clone();
+            self.enqueue(
+                Job::LoadClient {
+                    idx,
+                    remote,
+                    rclone_path,
+                },
+                "Reading rclone config...".to_string(),
+            );
+        }
     }
 
     fn show_edit_window(&mut self, ctx: &egui::Context) {
@@ -4212,13 +5148,17 @@ impl App {
         let Some(form) = self.edit_form.as_mut() else {
             return;
         };
+        let is_oauth = form.is_oauth;
+        let form_width = if is_oauth { 480.0 } else { 440.0 };
+        let field_width = if is_oauth { 440.0 } else { 400.0 };
+        let client_field_width = 380.0;
         egui::Window::new(format!("Edit {}", form.remote))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.set_width(440.0);
+                ui.set_width(form_width);
                 show_plain_label(ui, "Remote", false, false, "");
                 ui.label(
                     egui::RichText::new(form.remote.as_str())
@@ -4257,15 +5197,70 @@ impl App {
                     .size(11.0),
                 );
                 ui.add(
-                    egui::TextEdit::singleline(&mut form.volume).desired_width(400.0),
+                    egui::TextEdit::singleline(&mut form.volume).desired_width(field_width),
                 );
+                if is_oauth {
+                    ui.add_space(6.0);
+                    let id_bad = invalid == Some("client_id");
+                    let secret_bad = invalid == Some("client_secret");
+                    let has_stored_secret = form.has_stored_secret;
+                    section_card(ui, "OAuth client", |ui| {
+                        show_plain_label(ui, "Client ID", false, id_bad, "");
+                        let id_resp = show_with_invalid(ui, id_bad, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.client_id)
+                                    .desired_width(client_field_width),
+                            )
+                        });
+                        if id_resp.changed() {
+                            form.client_id_edited = true;
+                        }
+                        if form.client_loading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new("Reading current client ID…")
+                                        .color(UI_MUTED)
+                                        .size(11.5),
+                                );
+                            });
+                        }
+                        if let Some(err) = form.client_load_err.as_deref() {
+                            ui.label(
+                                egui::RichText::new(err).color(UI_RED).size(11.0),
+                            );
+                        }
+                        ui.add_space(2.0);
+                        show_plain_label(ui, "Client secret", false, secret_bad, "");
+                        show_with_invalid(ui, secret_bad, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.client_secret)
+                                    .password(true)
+                                    .desired_width(client_field_width)
+                                    .hint_text(if has_stored_secret {
+                                        "Leave blank to keep current secret"
+                                    } else {
+                                        "Enter client secret"
+                                    }),
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(
+                                "Stored in rclone's config for this remote. Leave the secret blank to keep the current one. Saving new credentials starts Reconnect.",
+                            )
+                            .color(UI_MUTED)
+                            .size(11.0),
+                        );
+                    });
+                }
                 if !form.error.is_empty() {
                     ui.add_space(4.0);
                     status_banner(ui, false, form.error.as_str());
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if primary_button(ui, !busy, "Save").clicked() {
+                    if primary_button(ui, !busy && !form.client_loading, "Save").clicked() {
                         save = true;
                     }
                     if secondary_button(ui, true, "Cancel").clicked() {
@@ -4282,6 +5277,46 @@ impl App {
                 self.submit_edit_form(form);
             }
         }
+    }
+
+    /// Validate the form's letter/volume against the current config, apply any
+    /// change to `self.cfg` and save. On error the form's `error` field is set
+    /// and the config is left untouched. Returns false when the edit cannot be
+    /// applied; true also when there was nothing to change.
+    fn apply_edit_config(&mut self, form: &mut EditForm) -> bool {
+        let idx = form.idx;
+        if idx >= self.cfg.accounts.len() || self.cfg.accounts[idx].remote != form.remote {
+            form.error = "Account changed or removed; edit cancelled.".to_string();
+            form.invalid_field = None;
+            return false;
+        }
+        let (new_letter, new_volume) =
+            match validate_edit(&self.cfg, idx, &form.letter, &form.volume) {
+                Ok(v) => v,
+                Err((msg, field)) => {
+                    form.error = msg;
+                    form.invalid_field = field;
+                    return false;
+                }
+            };
+        let old_letter = self.cfg.accounts[idx].drive_letter.clone();
+        let old_volume = self.cfg.accounts[idx].volume_name.clone();
+        let letter_changed =
+            old_letter.trim().to_ascii_uppercase() != new_letter.trim().to_ascii_uppercase();
+        let volume_changed = effective_volume(&self.cfg.accounts[idx]) != new_volume;
+        if !letter_changed && !volume_changed {
+            return true;
+        }
+        self.cfg.accounts[idx].drive_letter = new_letter;
+        self.cfg.accounts[idx].volume_name = new_volume;
+        if let Err(e) = save_config(&self.cfg) {
+            self.cfg.accounts[idx].drive_letter = old_letter;
+            self.cfg.accounts[idx].volume_name = old_volume;
+            form.error = format!("Could not save config: {}", e);
+            form.invalid_field = None;
+            return false;
+        }
+        true
     }
 
     fn submit_edit_form(&mut self, form: EditForm) {
@@ -4309,26 +5344,54 @@ impl App {
                     return;
                 }
             };
+        let client_edit = if form.is_oauth {
+            match resolve_client_edit(
+                form.existing_client_id.as_deref(),
+                &form.client_id,
+                &form.client_secret,
+            ) {
+                Ok(c) => c,
+                Err((msg, field)) => {
+                    let mut f = form;
+                    f.error = msg;
+                    f.invalid_field = field;
+                    self.edit_form = Some(f);
+                    return;
+                }
+            }
+        } else {
+            ClientEdit {
+                client_id: None,
+                client_secret: None,
+            }
+        };
+        let creds_changed = client_edit.client_id.is_some() || client_edit.client_secret.is_some();
         let remote = self.cfg.accounts[idx].remote.clone();
         let old_letter = self.cfg.accounts[idx].drive_letter.clone();
-        let old_volume = self.cfg.accounts[idx].volume_name.clone();
         let letter_changed =
             old_letter.trim().to_ascii_uppercase() != new_letter.trim().to_ascii_uppercase();
         let volume_changed = effective_volume(&self.cfg.accounts[idx]) != new_volume;
-        if !letter_changed && !volume_changed {
+        if !letter_changed && !volume_changed && !creds_changed {
             self.edit_form = None;
             self.set_msg(true, "No changes.".to_string());
             return;
         }
-        self.cfg.accounts[idx].drive_letter = new_letter;
-        self.cfg.accounts[idx].volume_name = new_volume;
-        if let Err(e) = save_config(&self.cfg) {
-            self.cfg.accounts[idx].drive_letter = old_letter;
-            self.cfg.accounts[idx].volume_name = old_volume;
-            let mut f = form;
-            f.error = format!("Could not save config: {}", e);
-            f.invalid_field = None;
-            self.edit_form = Some(f);
+        if creds_changed {
+            let rclone_path = self.cfg.rclone_path.clone();
+            self.enqueue(
+                Job::UpdateClient {
+                    form,
+                    client_id: client_edit.client_id,
+                    client_secret: client_edit.client_secret,
+                    rclone_path,
+                },
+                "Updating OAuth client...".to_string(),
+            );
+            return;
+        }
+        let mut form = form;
+        if !self.apply_edit_config(&mut form) {
+            self.edit_form = Some(form);
             return;
         }
         self.edit_form = None;
@@ -4374,8 +5437,7 @@ impl App {
             format!("{}:", acc.remote),
             "--ask-password=false".into(),
         ];
-        let log_name = format!("oauth_{}.log", acc.remote);
-        let log_path = base_dir().join(&log_name);
+        let log_path = base_dir().join(format!("oauth_{}.log", acc.remote));
         match spawn_oauth(&rclone, &args, &log_path) {
             Ok((child, stdin)) => {
                 self.oauth_pid.store(child.id(), Ordering::SeqCst);
@@ -4386,7 +5448,6 @@ impl App {
                     child,
                     stdin: Some(stdin),
                     log_path,
-                    log_name,
                     note: String::new(),
                 });
                 self.set_msg(
@@ -4426,7 +5487,10 @@ impl App {
                     drop(flow.stdin.take());
                     let _ = flow.child.kill();
                     let _ = flow.child.wait();
-                    self.set_msg(false, format!("Sign-in failed for '{}': {}", flow.remote, e));
+                    let _ = fs::remove_file(&flow.log_path);
+                    let msg = format!("Sign-in failed for '{}': {}", flow.remote, e);
+                    log_lines("oauth: failed", &[msg.clone()]);
+                    self.set_msg(false, msg);
                 }
             }
             Some(Done::Finished(status)) => {
@@ -4436,7 +5500,6 @@ impl App {
                 self.oauth_pid.store(0, Ordering::SeqCst);
                 drop(flow.stdin.take());
                 let remote = flow.remote.clone();
-                let log_name = flow.log_name.clone();
                 let log_path = flow.log_path.clone();
                 if status.success() {
                     match flow.kind {
@@ -4467,23 +5530,34 @@ impl App {
                             self.enqueue_sync(SyncCtx::Reconnected(remote.clone()));
                         }
                     }
+                    let _ = fs::remove_file(&log_path);
                 } else {
                     let code = status
                         .code()
                         .map(|c| c.to_string())
                         .unwrap_or_else(|| "unknown".to_string());
-                    let last = last_log_line(&log_path);
+                    let last = credential_free_error_line(&read_log_tail(
+                        &log_path,
+                        ERROR_TAIL_MAX_BYTES,
+                    ));
                     let msg = if last.is_empty() {
                         format!(
-                            "Sign-in failed for '{}' (rclone exited with code {}). See {} for details.",
-                            remote, code, log_name
+                            "Sign-in failed for '{}' (rclone exited with code {}).",
+                            remote, code
                         )
                     } else {
+                        let hint = if last.to_ascii_lowercase().contains("invalid_client") {
+                            " — Google rejected the client_id/client_secret pair; fix it in Edit account or pick a valid preset."
+                        } else {
+                            ""
+                        };
                         format!(
-                            "Sign-in failed for '{}' (rclone exited with code {}): {}. See {} for details.",
-                            remote, code, last, log_name
+                            "Sign-in failed for '{}' (rclone exited with code {}): {}{}",
+                            remote, code, last, hint
                         )
                     };
+                    log_lines("oauth: failed", &[msg.clone()]);
+                    let _ = fs::remove_file(&log_path);
                     self.set_msg(false, msg);
                 }
                 ctx.request_repaint();
@@ -4531,9 +5605,8 @@ impl App {
                     });
                     ui.add_space(2.0);
                     ui.label(
-                        egui::RichText::new(format!("Details are logged to {}", flow.log_name))
+                        egui::RichText::new("The failure reason is shown here if sign-in fails.")
                             .color(UI_MUTED)
-                            .monospace()
                             .size(11.5),
                     );
                     if !flow.note.is_empty() {
@@ -4593,6 +5666,7 @@ impl App {
                 drop(flow.stdin.take());
                 let _ = flow.child.kill();
                 let _ = flow.child.wait();
+                let _ = fs::remove_file(&flow.log_path);
                 self.set_msg(false, format!("Sign-in cancelled for '{}'.", flow.remote));
             }
         }
@@ -4689,6 +5763,9 @@ impl eframe::App for App {
             if !self.closing_hidden {
                 self.closing_hidden = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                if let Some(tray) = self.tray.take() {
+                    let _ = tray.set_visible(false);
+                }
             }
             return;
         }
@@ -4702,11 +5779,15 @@ impl eframe::App for App {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self.tray.is_some() {
+            if should_hide_to_tray(self.tray.is_some(), self.cfg.disable_close_to_tray) {
                 // Window X: hide to the notification area; mounts keep running.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
-                // No tray to restore from: closing the window performs full shutdown.
+                // No tray to restore from, or close-to-tray disabled: X performs full shutdown.
+                if let Some(tray) = self.tray.take() {
+                    let _ = tray.set_visible(false);
+                    drop(tray);
+                }
                 begin_tray_shutdown(&self.closing, &self.oauth_pid, "window: close");
                 self.closing_hidden = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -4804,6 +5885,7 @@ impl eframe::App for App {
             });
 
         let mut add_clicked = false;
+        let mut tray_setting_changed: Option<bool> = None;
         let bottom_frame = egui::Frame::new()
             .fill(UI_PANEL)
             .inner_margin(egui::Margin::symmetric(14, 8));
@@ -4811,9 +5893,29 @@ impl eframe::App for App {
             .frame(bottom_frame)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let can_add = !busy && self.oauth.is_none() && self.add_form.is_none();
+                    let can_add = !busy
+                        && self.oauth.is_none()
+                        && self.add_form.is_none()
+                        && self.edit_form.is_none();
                     if primary_button(ui, can_add, "+ Add account").clicked() {
                         add_clicked = true;
+                    }
+                    ui.add_space(12.0);
+                    let mut disable_tray = self.cfg.disable_close_to_tray;
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            egui::Checkbox::new(
+                                &mut disable_tray,
+                                "Disable X → move to tray (show hidden icons)",
+                            ),
+                        )
+                        .on_hover_text(
+                            "Off (default): clicking X hides MountStorage to the notification area and mounts keep running. On: clicking X exits and stops managed mounts.",
+                        )
+                        .changed()
+                    {
+                        tray_setting_changed = Some(disable_tray);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mounted = self
@@ -4834,6 +5936,20 @@ impl eframe::App for App {
                     });
                 });
             });
+
+        if let Some(disable) = tray_setting_changed {
+            if self.cfg.disable_close_to_tray != disable {
+                self.cfg.disable_close_to_tray = disable;
+                match save_config(&self.cfg) {
+                    Ok(()) if disable => self.set_msg(
+                        true,
+                        "X now exits MountStorage and stops managed mounts.".to_string(),
+                    ),
+                    Ok(()) => self.set_msg(true, "X now hides MountStorage to the tray.".to_string()),
+                    Err(e) => self.set_msg(false, format!("Could not save setting: {}", e)),
+                }
+            }
+        }
 
         let mut row_action: Option<(usize, RowAction)> = None;
         let central_frame = egui::Frame::new()
@@ -5028,7 +6144,7 @@ impl eframe::App for App {
                                         }
                                         if secondary_button(ui, !busy, "Edit")
                                             .on_hover_text(
-                                                "Change drive letter and volume name",
+                                                "Change drive letter, volume name and (for OAuth accounts) OAuth client ID / secret",
                                             )
                                             .clicked()
                                             && row_action.is_none()
@@ -5170,6 +6286,24 @@ mod tests {
     }
 
     #[test]
+    fn remove_preset_across_backends_leaves_others() {
+        let mut v = vec![
+            preset("Home", "drive-id", "drive-secret"),
+            preset_for("dropbox", "Home", "dropbox-id", "dropbox-secret"),
+            preset_for("onedrive", "Work", "od-id", "od-secret"),
+        ];
+        // Delete the Dropbox preset while a Drive form is open.
+        assert!(remove_preset(&mut v, "dropbox", "Home"));
+        assert_eq!(v.len(), 2);
+        assert_eq!(find_preset(&v, "drive", "Home").map(|p| p.client_id.as_str()), Some("drive-id"));
+        assert!(find_preset(&v, "dropbox", "Home").is_none());
+        assert!(remove_preset(&mut v, "onedrive", "work"));
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].backend, "drive");
+        assert!(!remove_preset(&mut v, "dropbox", "Home"));
+    }
+
+    #[test]
     fn presets_are_scoped_per_backend() {
         let mut v = Vec::new();
         upsert_preset(&mut v, "drive", "Home", "drive-id", "drive-secret").expect("drive");
@@ -5255,6 +6389,210 @@ mod tests {
     }
 
     #[test]
+    fn dpapi_secret_roundtrip_encrypts_and_decrypts() {
+        let enc = encrypt_secret_field("s3cr3t").expect("encrypt");
+        assert!(enc.starts_with(SECRET_PREFIX), "prefix missing");
+        assert_ne!(enc, "s3cr3t");
+        assert!(!enc.contains("s3cr3t"));
+        assert_eq!(decrypt_secret_field(&enc).as_deref(), Some("s3cr3t"));
+        assert_eq!(encrypt_secret_field("").as_deref(), Some(""));
+        assert_eq!(encrypt_secret_field("   ").as_deref(), Some(""));
+        assert_eq!(decrypt_secret_field("").as_deref(), Some(""));
+        // Legacy plaintext values pass through unchanged.
+        assert_eq!(decrypt_secret_field("plain-old").as_deref(), Some("plain-old"));
+    }
+
+    #[test]
+    fn serialize_presets_encrypts_secret_and_roundtrips() {
+        let original = vec![
+            preset("Home", "home.apps.googleusercontent.com", "hunter2"),
+            preset_for("dropbox", "Work", "work-id", ""),
+        ];
+        let text = serialize_presets(&original).expect("serialize");
+        assert!(!text.contains("hunter2"), "plaintext secret leaked");
+        assert!(text.contains(SECRET_PREFIX), "missing ciphertext prefix");
+        assert!(text.contains("home.apps.googleusercontent.com"));
+        let parsed = parse_presets(&text);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "Home");
+        assert_eq!(parsed[0].client_id, "home.apps.googleusercontent.com");
+        assert_eq!(parsed[0].client_secret, "hunter2");
+        assert_eq!(parsed[1].client_secret, "");
+        let report = parse_presets_report(&text);
+        assert!(!report.had_plaintext);
+        assert_eq!(report.decrypt_failures, 0);
+    }
+
+    #[test]
+    fn parse_presets_legacy_plaintext_sets_migration_flag() {
+        let legacy = r#"{"presets":[{"name":"Home","backend":"drive","client_id":"id","client_secret":"plain-secret"}]}"#;
+        let report = parse_presets_report(legacy);
+        assert!(report.had_plaintext);
+        assert_eq!(report.decrypt_failures, 0);
+        assert_eq!(report.presets[0].client_secret, "plain-secret");
+        let encrypted = serialize_presets(&report.presets).expect("serialize");
+        assert!(!encrypted.contains("plain-secret"));
+        let report2 = parse_presets_report(&encrypted);
+        assert!(!report2.had_plaintext);
+        assert_eq!(report2.decrypt_failures, 0);
+        assert_eq!(report2.presets[0].client_secret, "plain-secret");
+    }
+
+    #[test]
+    fn parse_presets_bad_ciphertext_yields_empty_secret() {
+        let good = encrypt_secret_field("good-secret").expect("encrypt");
+        let text = format!(
+            r#"{{"presets":[
+                {{"name":"BadHex","client_id":"a","client_secret":"enc:v1:nothex"}},
+                {{"name":"BadBlob","client_id":"b","client_secret":"enc:v1:deadbeef"}},
+                {{"name":"Empty","client_id":"c","client_secret":"enc:v1:"}},
+                {{"name":"Good","client_id":"d","client_secret":"{}"}}
+            ]}}"#,
+            good
+        );
+        let report = parse_presets_report(&text);
+        assert_eq!(report.decrypt_failures, 3);
+        assert_eq!(report.presets.len(), 4);
+        assert_eq!(report.presets[0].client_secret, "");
+        assert_eq!(report.presets[1].client_secret, "");
+        assert_eq!(report.presets[2].client_secret, "");
+        assert_eq!(report.presets[3].name, "Good");
+        assert_eq!(report.presets[3].client_secret, "good-secret");
+    }
+
+    #[test]
+    fn scrub_stale_oauth_logs_removes_only_oauth_logs() {
+        let dir = std::env::temp_dir().join(format!(
+            "mountstorage-scrub-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        for name in ["oauth_gdrive.log", "oauth_B.LOG", "manager.log", "notes.txt"] {
+            fs::write(dir.join(name), "x").expect("write");
+        }
+        let removed = scrub_stale_oauth_logs(&dir);
+        assert_eq!(removed, 2);
+        assert!(!dir.join("oauth_gdrive.log").exists());
+        assert!(!dir.join("oauth_B.LOG").exists());
+        assert!(dir.join("manager.log").exists());
+        assert!(dir.join("notes.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credential_free_error_line_keeps_fatal_token_error() {
+        let line = r#"Fatal error: failed to get token: oauth2: "invalid_client" "Unauthorized""#;
+        let text = format!("2026/12/21 10:00:00 INFO  : preparing sign-in\n{}\n", line);
+        let selected = credential_free_error_line(&text);
+        assert_eq!(selected, line);
+    }
+
+    #[test]
+    fn credential_free_error_line_redacts_secret_values() {
+        let raw_token = "ya29.A0AfH6SMBexampleTOKENvalueWITH1234567890abcdefghijklmnopqrstuvwxyz";
+        let json_line = format!(
+            r#"{{"access_token":"{}","token_type":"Bearer","error":"invalid_grant"}}"#,
+            raw_token
+        );
+        let out = credential_free_error_line(&json_line);
+        assert!(!out.is_empty());
+        assert!(out.contains("[redacted]"), "out: {}", out);
+        assert!(!out.contains(raw_token), "raw token leaked");
+        assert!(out.contains("invalid_grant"), "diagnostic lost: {}", out);
+
+        let raw_secret = "GOCSPX-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ";
+        let kv_line = format!("failed to update client_secret = {}", raw_secret);
+        let out2 = credential_free_error_line(&kv_line);
+        assert!(!out2.is_empty());
+        assert!(out2.contains("[redacted]"), "out2: {}", out2);
+        assert!(!out2.contains(raw_secret), "raw secret leaked");
+    }
+
+    #[test]
+    fn credential_free_error_line_prefers_fatal_over_trailing_noise() {
+        let fatal = r#"Fatal error: failed to get token: oauth2: "invalid_client" "Unauthorized""#;
+        let noise = format!("access_token={}", "A".repeat(120));
+        let text = format!("some info\n{}\n{}\n", fatal, noise);
+        let out = credential_free_error_line(&text);
+        assert_eq!(out, fatal);
+        assert!(!out.contains("AAAA"), "raw token leaked");
+    }
+
+    #[test]
+    fn credential_free_error_line_output_bounded_to_200_chars() {
+        let long = format!("error {}", "ab ".repeat(120));
+        let out = credential_free_error_line(&long);
+        assert_eq!(out.chars().count(), 200);
+        assert!(out.starts_with("error ab"));
+    }
+
+    #[test]
+    fn read_log_tail_feeds_credential_free_error_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "mountstorage-tail-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("oauth_test.log");
+        let fatal = r#"Fatal error: failed to get token: oauth2: "invalid_client" "Unauthorized""#;
+        let mut text = String::new();
+        for i in 0..1500 {
+            text.push_str(&format!(
+                "2026/12/21 10:00:00 INFO  : waiting for browser callback {}\n",
+                i
+            ));
+        }
+        text.push_str(fatal);
+        text.push('\n');
+        for _ in 0..5 {
+            text.push_str(&format!(
+                "2026/12/21 10:00:05 DEBUG : access_token=ya29.{} refresh_token=1//{}\n",
+                "A".repeat(80),
+                "B".repeat(80)
+            ));
+        }
+        fs::write(&path, &text).expect("write log");
+        let tail = read_log_tail(&path, ERROR_TAIL_MAX_BYTES);
+        assert!(tail.len() < text.len(), "tail should drop the head noise");
+        let out = credential_free_error_line(&tail);
+        assert_eq!(out, fatal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_add_requires_drive_oauth_credentials() {
+        let cfg = blank_cfg();
+        let mut f = form_for_display("Google Drive", &cfg);
+        let (msg, field) = expect_validation_err(validate_add(&cfg, &f));
+        assert_eq!(field.as_deref(), Some("client_id"));
+        assert!(msg.contains("Client ID"), "msg: {}", msg);
+        f.values.insert(
+            "client_id".to_string(),
+            "id.apps.googleusercontent.com".to_string(),
+        );
+        let (msg, field) = expect_validation_err(validate_add(&cfg, &f));
+        assert_eq!(field.as_deref(), Some("client_secret"));
+        assert!(msg.contains("Client secret"), "msg: {}", msg);
+        f.values.insert("client_secret".to_string(), "s3cr3t".to_string());
+        let v = validate_add(&cfg, &f).expect("drive with own creds");
+        assert_eq!(v.backend, "drive");
+        let map: BTreeMap<String, String> = v.values.iter().cloned().collect();
+        assert_eq!(
+            map.get("client_id").map(String::as_str),
+            Some("id.apps.googleusercontent.com")
+        );
+        assert_eq!(map.get("client_secret").map(String::as_str), Some("s3cr3t"));
+    }
+
+    #[test]
     fn legacy_config_parses_with_migration_defaults() {
         // Shape of the old gdrive_manager.json: no version, no account backend fields.
         let legacy = r#"{
@@ -5288,6 +6626,7 @@ mod tests {
         assert_eq!(cfg.accounts[0].task_name, "Rclone Google Drive Mount");
         assert_eq!(cfg.accounts[1].task_name(), "Rclone Mount GoogleDrivetwo");
         assert!(cfg.rclone_path.is_some());
+        assert!(!cfg.disable_close_to_tray);
 
         // Saving stamps version 2 and keeps the new account fields.
         let mut migrated = cfg.clone();
@@ -5299,6 +6638,33 @@ mod tests {
         assert_eq!(back.accounts[0].provider_label, "Google Drive");
         assert_eq!(back.accounts[0].auth, "oauth");
         assert!(!back.accounts[0].vfs_cache);
+        assert!(!back.disable_close_to_tray);
+    }
+
+    #[test]
+    fn config_disable_close_to_tray_defaults_false_and_round_trips() {
+        assert!(!Config::default().disable_close_to_tray);
+        assert!(!seed_config().disable_close_to_tray);
+        assert!(!blank_cfg().disable_close_to_tray);
+
+        let minimal = r#"{"version":2,"accounts":[],"rclone_path":null}"#;
+        let parsed: Config = serde_json::from_str(minimal).expect("minimal config parses");
+        assert!(!parsed.disable_close_to_tray);
+
+        let mut cfg = blank_cfg();
+        cfg.disable_close_to_tray = true;
+        let text = serde_json::to_string_pretty(&cfg).expect("serialize");
+        assert!(text.contains("\"disable_close_to_tray\": true"));
+        let back: Config = serde_json::from_str(&text).expect("reparse");
+        assert!(back.disable_close_to_tray);
+    }
+
+    #[test]
+    fn should_hide_to_tray_truth_table() {
+        assert!(should_hide_to_tray(true, false));
+        assert!(!should_hide_to_tray(true, true));
+        assert!(!should_hide_to_tray(false, false));
+        assert!(!should_hide_to_tray(false, true));
     }
 
     #[test]
@@ -5682,6 +7048,7 @@ mod tests {
             version: CONFIG_VERSION,
             accounts: Vec::new(),
             rclone_path: None,
+            disable_close_to_tray: false,
         }
     }
 
@@ -5900,22 +7267,220 @@ mod tests {
     }
 
     #[test]
-    fn dump_remote_type_finds_remote_case_insensitively() {
-        let dump = r#"{"gdrive":{"type":"drive","scope":"drive"},"dav":{"type":"webdav"}}"#;
+    fn dump_remote_type_requires_exact_remote_name() {
+        let dump = r#"{"GoogleDrive":{"type":"drive","scope":"drive"},"dav":{"type":"webdav"}}"#;
         assert_eq!(
-            dump_remote_type(dump, "gdrive").unwrap().as_deref(),
+            dump_remote_type(dump, "GoogleDrive").unwrap().as_deref(),
             Some("drive")
         );
+        // rclone config sections are case-sensitive: a typed name that differs
+        // in case must not match an existing section.
+        assert_eq!(dump_remote_type(dump, "googledrive").unwrap(), None);
+        assert_eq!(dump_remote_type(dump, "GDRIVE").unwrap(), None);
         assert_eq!(
-            dump_remote_type(dump, "GDRIVE").unwrap().as_deref(),
-            Some("drive")
-        );
-        assert_eq!(
-            dump_remote_type(dump, " Dav ").unwrap().as_deref(),
+            dump_remote_type(dump, " dav ").unwrap().as_deref(),
             Some("webdav")
         );
+        assert_eq!(dump_remote_type(dump, "Dav").unwrap(), None);
         assert_eq!(dump_remote_type(dump, "missing").unwrap(), None);
         assert!(dump_remote_type("not json", "x").is_err());
+    }
+
+    #[test]
+    fn dump_remote_client_id_parses_exact_remote_and_hides_secret() {
+        let dump = r#"{
+            "GoogleDrive": {"type":"drive","client_id":"upper-id.apps.googleusercontent.com","client_secret":"upper-secret"},
+            "googledrive": {"type":"drive","client_id":"  lower-id  ","client_secret":"lower-secret"},
+            "nosecret": {"type":"drive","client_id":"id-only"},
+            "empty": {"type":"drive","client_id":"   ","client_secret":"   "}
+        }"#;
+        let (id, has_secret) = dump_remote_client_id(dump, "googledrive")
+            .unwrap()
+            .expect("exact lowercase remote");
+        assert_eq!(id.as_deref(), Some("lower-id"));
+        assert!(has_secret);
+        let (id, has_secret) = dump_remote_client_id(dump, "GoogleDrive")
+            .unwrap()
+            .expect("exact uppercase remote");
+        assert_eq!(id.as_deref(), Some("upper-id.apps.googleusercontent.com"));
+        assert!(has_secret);
+        // Case mismatch does not match a section.
+        assert_eq!(dump_remote_client_id(dump, "GOOGLEDRIVE").unwrap(), None);
+        let (id, has_secret) = dump_remote_client_id(dump, "nosecret").unwrap().unwrap();
+        assert_eq!(id.as_deref(), Some("id-only"));
+        assert!(!has_secret);
+        let (id, has_secret) = dump_remote_client_id(dump, "empty").unwrap().unwrap();
+        assert_eq!(id, None);
+        assert!(!has_secret);
+        assert_eq!(dump_remote_client_id(dump, "missing").unwrap(), None);
+        assert!(dump_remote_client_id("not json", "x").is_err());
+        // The secret value never appears in the parsed result.
+        let parsed = format!(
+            "{:?} {:?}",
+            dump_remote_client_id(dump, "googledrive").unwrap(),
+            dump_remote_client_id(dump, "GoogleDrive").unwrap()
+        );
+        assert!(!parsed.contains("lower-secret"));
+        assert!(!parsed.contains("upper-secret"));
+    }
+
+    #[test]
+    fn build_update_client_args_deterministic_and_trimmed() {
+        let both = build_update_client_args("gdrive", Some("  id1  "), Some(" sec1 ")).unwrap();
+        let got: Vec<&str> = both.iter().map(String::as_str).collect();
+        assert_eq!(
+            got,
+            vec![
+                "config",
+                "update",
+                "gdrive",
+                "client_id",
+                "id1",
+                "client_secret",
+                "sec1",
+                "config_refresh_token",
+                "false",
+                "--non-interactive",
+                "--ask-password=false",
+            ]
+        );
+
+        let id_only = build_update_client_args("gdrive", Some("id1"), None).unwrap();
+        let got: Vec<&str> = id_only.iter().map(String::as_str).collect();
+        assert_eq!(
+            got,
+            vec![
+                "config",
+                "update",
+                "gdrive",
+                "client_id",
+                "id1",
+                "config_refresh_token",
+                "false",
+                "--non-interactive",
+                "--ask-password=false",
+            ]
+        );
+
+        let secret_only = build_update_client_args("gdrive", None, Some("sec1")).unwrap();
+        let got: Vec<&str> = secret_only.iter().map(String::as_str).collect();
+        assert_eq!(
+            got,
+            vec![
+                "config",
+                "update",
+                "gdrive",
+                "client_secret",
+                "sec1",
+                "config_refresh_token",
+                "false",
+                "--non-interactive",
+                "--ask-password=false",
+            ]
+        );
+
+        assert_eq!(build_update_client_args("gdrive", None, None), None);
+        assert_eq!(
+            build_update_client_args("gdrive", Some("   "), Some("  ")),
+            None
+        );
+
+        // Blank id is omitted even when a real secret is present.
+        let mixed = build_update_client_args("gdrive", Some("  "), Some("sec1")).unwrap();
+        assert!(!mixed.iter().any(|a| a == "client_id"));
+        assert!(mixed.iter().any(|a| a == "client_secret"));
+    }
+
+    #[test]
+    fn resolve_client_edit_rules() {
+        // New Client ID without a secret is rejected on the secret field.
+        let (msg, field) = resolve_client_edit(Some("old-id"), "new-id", "").unwrap_err();
+        assert!(msg.contains("Client secret"), "msg: {}", msg);
+        assert_eq!(field.as_deref(), Some("client_secret"));
+
+        // Unchanged ID with a new secret updates only the secret.
+        let edit = resolve_client_edit(Some("same-id"), "same-id", " new-secret ").unwrap();
+        assert_eq!(edit.client_id, None);
+        assert_eq!(edit.client_secret.as_deref(), Some("new-secret"));
+
+        // Blank ID + blank secret is a no-op.
+        let edit = resolve_client_edit(Some("same-id"), "  ", "  ").unwrap();
+        assert_eq!(
+            edit,
+            ClientEdit {
+                client_id: None,
+                client_secret: None
+            }
+        );
+
+        // ID equal to the stored one + blank secret is a no-op.
+        let edit = resolve_client_edit(Some("same-id"), "same-id", "").unwrap();
+        assert_eq!(
+            edit,
+            ClientEdit {
+                client_id: None,
+                client_secret: None
+            }
+        );
+
+        // New ID with matching secret sends both (trimmed).
+        let edit = resolve_client_edit(Some("old-id"), " new-id ", " new-secret ").unwrap();
+        assert_eq!(edit.client_id.as_deref(), Some("new-id"));
+        assert_eq!(edit.client_secret.as_deref(), Some("new-secret"));
+
+        // No stored ID yet: any non-empty ID counts as a change.
+        let edit = resolve_client_edit(None, "first-id", "first-secret").unwrap();
+        assert_eq!(edit.client_id.as_deref(), Some("first-id"));
+        assert_eq!(edit.client_secret.as_deref(), Some("first-secret"));
+        let (_, field) = resolve_client_edit(None, "first-id", "").unwrap_err();
+        assert_eq!(field.as_deref(), Some("client_secret"));
+
+        // Control characters are rejected on the offending field.
+        let (msg, field) = resolve_client_edit(None, "bad\nid", "sec").unwrap_err();
+        assert_eq!(msg, "Client ID may not contain control characters.");
+        assert_eq!(field.as_deref(), Some("client_id"));
+        let (msg, field) = resolve_client_edit(None, "good-id", "bad\tsecret").unwrap_err();
+        assert_eq!(msg, "Client secret may not contain control characters.");
+        assert_eq!(field.as_deref(), Some("client_secret"));
+    }
+
+    #[test]
+    fn oauth_creds_from_values_extracts_only_nonempty() {
+        let vals: Vec<(String, String)> = [
+            ("client_id", "  id1  "),
+            ("client_secret", " sec1 "),
+            ("scope", "drive"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(
+            oauth_creds_from_values(&vals),
+            (Some("id1".to_string()), Some("sec1".to_string()))
+        );
+        let vals: Vec<(String, String)> = [("client_id", "   "), ("client_secret", "")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(oauth_creds_from_values(&vals), (None, None));
+        let vals = vec![("client_secret".to_string(), "only-secret".to_string())];
+        assert_eq!(
+            oauth_creds_from_values(&vals),
+            (None, Some("only-secret".to_string()))
+        );
+    }
+
+    #[test]
+    fn looks_like_question_json_detects_interactive_prompt() {
+        assert!(looks_like_question_json(
+            r#"[{"Name":"client_id","State":"","Option":{}}]"#
+        ));
+        assert!(looks_like_question_json(
+            r#"{"State":"","Option":{},"Help":"..."}"#
+        ));
+        assert!(!looks_like_question_json(""));
+        assert!(!looks_like_question_json(r#"{"client_id":"id1"}"#));
+        assert!(!looks_like_question_json(r#"{"State":"x"}"#));
     }
 
     #[test]
