@@ -6,13 +6,13 @@
 
 **Every rclone cloud, mounted as a Windows drive — in one clean tray app.**
 
-[![Version v0.4.0](https://img.shields.io/badge/version-v0.4.0-blue.svg)](https://github.com/KMCdev/MountStorage/releases/tag/v0.4.0)
+[![Version v0.5.0](https://img.shields.io/badge/version-v0.5.0-blue.svg)](https://github.com/KMCdev/MountStorage/releases/tag/v0.5.0)
 ![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6.svg?logo=windows&logoColor=white)
 ![145 presets · 75 backends](https://img.shields.io/badge/providers-145%20presets%20%C2%B7%2075%20backends-2ea44f.svg)
 ![MIT license](https://img.shields.io/badge/license-MIT-green.svg)
 ![Rust + egui](https://img.shields.io/badge/built%20with-Rust%20%2B%20egui-orange.svg)
 
-[![Download MountStorage v0.4.0](https://img.shields.io/badge/Download-MountStorage%20v0.4.0-2ea44f?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/KMCdev/MountStorage/releases/latest)
+[![Download MountStorage v0.5.0](https://img.shields.io/badge/Download-MountStorage%20v0.5.0-2ea44f?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/KMCdev/MountStorage/releases/latest)
 [![Watch demo](https://img.shields.io/badge/Watch%20demo-27%20s-6f42c1?style=for-the-badge&logo=youtube&logoColor=white)](#demo)
 
 </div>
@@ -23,7 +23,7 @@
 
 <div align="center">
 
-<video src="https://github.com/KMCdev/MountStorage/releases/download/v0.4.0/demo.mp4" poster="assets/demo-poster.png" controls muted autoplay loop playsinline width="100%">
+<video src="https://github.com/KMCdev/MountStorage/releases/download/v0.5.0/demo.mp4" poster="assets/demo-poster.png" controls muted autoplay loop playsinline width="100%">
   <img src="assets/demo.gif" alt="MountStorage animated demo">
 </video>
 
@@ -119,7 +119,7 @@ The Add account wizard lists **145 curated presets** covering **75 backends**. E
 
 **Requirements:** Windows 10 or 11, x64.
 
-1. Download **`MountStorage-v0.4.0-win64.zip`** from [Releases](https://github.com/KMCdev/MountStorage/releases/latest) and extract it to a writable folder you own.
+1. Download **`MountStorage-v0.5.0-win64.zip`** from [Releases](https://github.com/KMCdev/MountStorage/releases/latest) and extract it to a writable folder you own.
 2. Run `MountStorage.exe`. The zip is self-contained — no installer and no separate rclone download needed.
 3. Click **+ Add account**, then search or pick a category in the provider picker.
 4. Choose a provider and fill in the dynamic form. For OAuth providers, finish the browser sign-in while the waiting window is open; for S3-compatible brands, paste your access key ID and secret (presets fill endpoint/provider values for you).
