@@ -256,6 +256,8 @@ struct Account {
     enabled: bool,
     #[serde(default)]
     task_name: String,
+    #[serde(default)]
+    vfs_cache: bool,
 }
 
 fn default_volume() -> String {
@@ -285,7 +287,12 @@ impl Account {
             volume_name: volume,
             enabled,
             task_name,
+            vfs_cache: false,
         }
+    }
+
+    fn vfs_cache_mode(&self) -> &'static str {
+        if self.vfs_cache { "full" } else { "off" }
     }
 
     fn task_name(&self) -> String {
@@ -823,20 +830,54 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+fn xml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        if let Some(after) = tail.strip_prefix("&amp;") {
+            out.push('&');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("&lt;") {
+            out.push('<');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("&gt;") {
+            out.push('>');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("&quot;") {
+            out.push('"');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = after;
+        } else {
+            out.push('&');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn effective_volume(acc: &Account) -> String {
+    let mut volume = acc.volume_name.trim().to_string();
+    if volume.is_empty() {
+        volume = "Google Drive".to_string();
+    }
+    volume.replace('"', "'")
+}
+
 fn task_xml(acc: &Account, rclone: &str, exe: &str) -> String {
     let user = format!(
         "{}\\{}",
         std::env::var("USERDOMAIN").unwrap_or_default(),
         std::env::var("USERNAME").unwrap_or_default()
     );
-    let mut volume = acc.volume_name.trim().to_string();
-    if volume.is_empty() {
-        volume = "Google Drive".to_string();
-    }
-    volume = volume.replace('"', "'");
+    let volume = effective_volume(acc);
     let args = format!(
-        "--mount-helper \"{}\" mount {}: {}: --vfs-cache-mode off --links --volname \"{}\" --no-console",
-        rclone, acc.remote, acc.drive_letter, volume
+        "--mount-helper \"{}\" mount {}: {}: --vfs-cache-mode {} --links --volname \"{}\" --no-console",
+        rclone, acc.remote, acc.drive_letter, acc.vfs_cache_mode(), volume
     );
     let cmd_x = xml_escape(exe);
     let args_x = xml_escape(&args);
@@ -928,6 +969,58 @@ fn task_xml_is_helper(xml: &str, exe: &str, rclone: &str) -> bool {
         && (hay.contains(&rclone_l) || hay.contains(&rclone_x))
 }
 
+fn task_xml_cache_mode(xml: &str) -> Option<String> {
+    let needle = "--vfs-cache-mode";
+    let start = xml.find(needle)? + needle.len();
+    let rest = xml[start..].trim_start();
+    let mode: String = rest
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '<')
+        .collect();
+    if mode.is_empty() { None } else { Some(mode.to_ascii_lowercase()) }
+}
+
+fn task_xml_drive_letter(xml: &str, remote: &str) -> Option<String> {
+    let hay = xml.to_ascii_lowercase();
+    let needle = format!("mount {}:", remote.to_ascii_lowercase());
+    let start = hay.find(&needle)? + needle.len();
+    let rest = xml[start..].trim_start();
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_ascii_uppercase())
+    }
+}
+
+fn task_xml_volume(xml: &str) -> Option<String> {
+    let needle = "--volname ";
+    let start = xml.find(needle)? + needle.len();
+    let rest = xml[start..].trim_start();
+    let (open, close) = if rest.starts_with("&quot;") {
+        ("&quot;", "&quot;")
+    } else if rest.starts_with('"') {
+        ("\"", "\"")
+    } else {
+        return None;
+    };
+    let body = rest.strip_prefix(open)?;
+    let end = body.find(close)?;
+    Some(xml_unescape(&body[..end]).trim().to_string())
+}
+
+fn task_xml_matches(xml: &str, acc: &Account, exe: &str, rclone: &str) -> bool {
+    let letter = acc.drive_letter.trim().to_ascii_uppercase();
+    let volume = effective_volume(acc);
+    task_xml_is_helper(xml, exe, rclone)
+        && task_xml_cache_mode(xml).as_deref() == Some(acc.vfs_cache_mode())
+        && task_xml_drive_letter(xml, &acc.remote).as_deref() == Some(letter.as_str())
+        && task_xml_volume(xml).as_deref() == Some(volume.as_str())
+}
+
 fn ensure_task(acc: &Account, rclone: &str) -> Result<(), String> {
     let task = acc.task_name();
     let exe = std::env::current_exe()
@@ -938,7 +1031,7 @@ fn ensure_task(acc: &Account, rclone: &str) -> Result<(), String> {
         let valid = run_hidden("schtasks", &["/Query", "/TN", &task, "/XML"])
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| task_xml_is_helper(&decode_task_output(&o.stdout), &exe, rclone))
+            .map(|o| task_xml_matches(&decode_task_output(&o.stdout), acc, &exe, rclone))
             .unwrap_or(false);
         if valid {
             return Ok(());
@@ -1751,6 +1844,8 @@ const UI_RED: egui::Color32 = egui::Color32::from_rgb(240, 93, 94);
 #[derive(Clone, Copy)]
 enum RowAction {
     Toggle(bool),
+    Cache(bool),
+    Edit,
     Open,
     Reconnect,
     Remove,
@@ -1777,6 +1872,15 @@ struct AddForm {
     invalid_field: Option<String>,
 }
 
+struct EditForm {
+    idx: usize,
+    remote: String,
+    letter: String,
+    volume: String,
+    error: String,
+    invalid_field: Option<String>,
+}
+
 struct ValidAdd {
     remote: String,
     letter: String,
@@ -1798,6 +1902,7 @@ fn account_from_valid(v: &ValidAdd) -> Account {
         volume_name: v.volume.clone(),
         enabled: false,
         task_name: String::new(),
+        vfs_cache: false,
     }
 }
 
@@ -1826,6 +1931,8 @@ struct OAuthFlow {
 enum SyncCtx {
     Added(String),
     Reconnected(String),
+    CacheChanged,
+    Edited(String),
 }
 
 enum Job {
@@ -1900,6 +2007,7 @@ struct App {
     message: String,
     message_ok: bool,
     add_form: Option<AddForm>,
+    edit_form: Option<EditForm>,
     oauth: Option<OAuthFlow>,
     tray: Option<TrayIcon>,
     job_tx: Sender<Job>,
@@ -2693,6 +2801,77 @@ fn validate_add(cfg: &Config, f: &AddForm) -> Result<ValidAdd, (String, Option<S
     })
 }
 
+fn validate_edit_with_mask(
+    cfg: &Config,
+    idx: usize,
+    letter_raw: &str,
+    volume_raw: &str,
+    mask: u32,
+) -> Result<(String, String), (String, Option<String>)> {
+    let acc = cfg
+        .accounts
+        .get(idx)
+        .ok_or_else(|| ("Account no longer exists.".to_string(), None))?;
+    let letter_raw = letter_raw.trim().to_ascii_uppercase();
+    let mut lc = letter_raw.chars();
+    let letter = match (lc.next(), lc.next()) {
+        (Some(c), None) if c.is_ascii_uppercase() => c.to_string(),
+        _ => {
+            return Err((
+                "Drive letter must be a single letter A-Z.".to_string(),
+                Some("letter".to_string()),
+            ))
+        }
+    };
+    let current = acc.drive_letter.trim().to_ascii_uppercase();
+    if letter != current {
+        let bit = (letter.as_bytes()[0] - b'A') as u32;
+        if mask & (1u32 << bit) != 0 {
+            return Err((
+                format!(
+                    "Drive letter {}: is already in use by Windows or another drive.",
+                    letter
+                ),
+                Some("letter".to_string()),
+            ));
+        }
+    }
+    if cfg
+        .accounts
+        .iter()
+        .enumerate()
+        .any(|(j, a)| j != idx && a.drive_letter.trim().eq_ignore_ascii_case(&letter))
+    {
+        return Err((
+            format!("Drive letter {}: is already used by another account.", letter),
+            Some("letter".to_string()),
+        ));
+    }
+    let volume = {
+        let v = volume_raw.trim();
+        if v.is_empty() {
+            let p = acc.provider_label.trim();
+            if p.is_empty() {
+                "Google Drive".to_string()
+            } else {
+                p.to_string()
+            }
+        } else {
+            v.to_string()
+        }
+    };
+    Ok((letter, volume))
+}
+
+fn validate_edit(
+    cfg: &Config,
+    idx: usize,
+    letter_raw: &str,
+    volume_raw: &str,
+) -> Result<(String, String), (String, Option<String>)> {
+    validate_edit_with_mask(cfg, idx, letter_raw, volume_raw, logical_drives_mask())
+}
+
 /// Broken out for tests and the worker: build `rclone config create` arguments
 /// in deterministic key order. OAuth creates never pass token/auth endpoints
 /// or interactive config_* answers; other backends pass every non-empty value.
@@ -2987,6 +3166,7 @@ impl App {
             message,
             message_ok,
             add_form: None,
+            edit_form: None,
             oauth: None,
             tray,
             job_tx,
@@ -3169,6 +3349,26 @@ impl App {
                                 format!("Reconnected '{}' but task sync failed: {}", remote, errs.join("; ")),
                             );
                         }
+                    }
+                    SyncCtx::CacheChanged => {
+                        self.set_msg(
+                            errs.is_empty(),
+                            if errs.is_empty() {
+                                "Cache setting applied.".to_string()
+                            } else {
+                                errs.join("; ")
+                            },
+                        );
+                    }
+                    SyncCtx::Edited(remote) => {
+                        self.set_msg(
+                            errs.is_empty(),
+                            if errs.is_empty() {
+                                format!("Task updated for '{}'.", remote)
+                            } else {
+                                errs.join("; ")
+                            },
+                        );
                     }
                 }
             }
@@ -3977,6 +4177,176 @@ impl App {
         );
     }
 
+    fn open_edit_form(&mut self, idx: usize) {
+        if self.closing.load(Ordering::SeqCst)
+            || self.busy.is_some()
+            || self.oauth.is_some()
+            || self.edit_form.is_some()
+            || idx >= self.cfg.accounts.len()
+        {
+            return;
+        }
+        let (remote, letter, volume) = {
+            let acc = &self.cfg.accounts[idx];
+            (
+                acc.remote.clone(),
+                acc.drive_letter.clone(),
+                acc.volume_name.clone(),
+            )
+        };
+        self.edit_form = Some(EditForm {
+            idx,
+            remote,
+            letter,
+            volume,
+            error: String::new(),
+            invalid_field: None,
+        });
+    }
+
+    fn show_edit_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        let busy = self.busy.is_some();
+        let Some(form) = self.edit_form.as_mut() else {
+            return;
+        };
+        egui::Window::new(format!("Edit {}", form.remote))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                show_plain_label(ui, "Remote", false, false, "");
+                ui.label(
+                    egui::RichText::new(form.remote.as_str())
+                        .color(UI_MUTED)
+                        .size(12.5),
+                );
+                ui.add_space(2.0);
+                let invalid = form.invalid_field.as_deref();
+                let letter_bad = invalid == Some("letter");
+                show_plain_label(
+                    ui,
+                    "Drive letter",
+                    true,
+                    letter_bad,
+                    "Single Windows drive letter, e.g. G.",
+                );
+                ui.label(
+                    egui::RichText::new("Single letter A–Z.")
+                        .color(UI_MUTED)
+                        .size(11.0),
+                );
+                show_with_invalid(ui, letter_bad, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.letter)
+                            .desired_width(52.0)
+                            .char_limit(2),
+                    );
+                });
+                ui.add_space(2.0);
+                show_plain_label(ui, "Volume name", false, false, "");
+                ui.label(
+                    egui::RichText::new(
+                        "Shown in File Explorer; defaults to the provider name.",
+                    )
+                    .color(UI_MUTED)
+                    .size(11.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.volume).desired_width(400.0),
+                );
+                if !form.error.is_empty() {
+                    ui.add_space(4.0);
+                    status_banner(ui, false, form.error.as_str());
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, !busy, "Save").clicked() {
+                        save = true;
+                    }
+                    if secondary_button(ui, true, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel || !open {
+            self.edit_form = None;
+            return;
+        }
+        if save && !busy {
+            if let Some(form) = self.edit_form.take() {
+                self.submit_edit_form(form);
+            }
+        }
+    }
+
+    fn submit_edit_form(&mut self, form: EditForm) {
+        if self.busy.is_some() {
+            self.edit_form = Some(form);
+            return;
+        }
+        let idx = form.idx;
+        if idx >= self.cfg.accounts.len() || self.cfg.accounts[idx].remote != form.remote {
+            self.edit_form = None;
+            self.set_msg(
+                false,
+                "Account changed or removed; edit cancelled.".to_string(),
+            );
+            return;
+        }
+        let (new_letter, new_volume) =
+            match validate_edit(&self.cfg, idx, &form.letter, &form.volume) {
+                Ok(v) => v,
+                Err((msg, field)) => {
+                    let mut f = form;
+                    f.error = msg;
+                    f.invalid_field = field;
+                    self.edit_form = Some(f);
+                    return;
+                }
+            };
+        let remote = self.cfg.accounts[idx].remote.clone();
+        let old_letter = self.cfg.accounts[idx].drive_letter.clone();
+        let old_volume = self.cfg.accounts[idx].volume_name.clone();
+        let letter_changed =
+            old_letter.trim().to_ascii_uppercase() != new_letter.trim().to_ascii_uppercase();
+        let volume_changed = effective_volume(&self.cfg.accounts[idx]) != new_volume;
+        if !letter_changed && !volume_changed {
+            self.edit_form = None;
+            self.set_msg(true, "No changes.".to_string());
+            return;
+        }
+        self.cfg.accounts[idx].drive_letter = new_letter;
+        self.cfg.accounts[idx].volume_name = new_volume;
+        if let Err(e) = save_config(&self.cfg) {
+            self.cfg.accounts[idx].drive_letter = old_letter;
+            self.cfg.accounts[idx].volume_name = old_volume;
+            let mut f = form;
+            f.error = format!("Could not save config: {}", e);
+            f.invalid_field = None;
+            self.edit_form = Some(f);
+            return;
+        }
+        self.edit_form = None;
+        let mounted = pid_for_remote(&self.mounts, &remote).is_some();
+        if mounted {
+            self.set_msg(
+                false,
+                format!(
+                    "Saved. Turn '{}' off and on again to apply the new settings.",
+                    remote
+                ),
+            );
+        } else {
+            self.enqueue_sync(SyncCtx::Edited(remote.clone()));
+            self.set_msg(true, format!("Updated '{}'.", remote));
+        }
+    }
+
     fn start_reconnect(&mut self, idx: usize) {
         if self.oauth.is_some() || idx >= self.cfg.accounts.len() {
             return;
@@ -4086,6 +4456,7 @@ impl App {
                                 volume_name: volume,
                                 enabled: false,
                                 task_name: String::new(),
+                                vfs_cache: false,
                             });
                             let _ = save_config(&self.cfg);
                             self.set_msg(true, format!("Signed in '{}'; setting up task...", remote));
@@ -4234,6 +4605,9 @@ impl App {
         {
             return;
         }
+        if self.edit_form.is_some() {
+            return;
+        }
         match action {
             RowAction::Toggle(on) => {
                 if self.oauth.is_some() {
@@ -4256,6 +4630,25 @@ impl App {
                 };
                 self.enqueue(job, label);
             }
+            RowAction::Cache(on) => {
+                if self.oauth.is_some() {
+                    return;
+                }
+                let remote = self.cfg.accounts[idx].remote.clone();
+                let mounted = pid_for_remote(&self.mounts, &remote).is_some();
+                self.cfg.accounts[idx].vfs_cache = on;
+                let _ = save_config(&self.cfg);
+                if mounted {
+                    self.set_msg(
+                        false,
+                        format!("Cache setting saved. Turn '{}' off and on again to apply it.", remote),
+                    );
+                } else {
+                    self.enqueue_sync(SyncCtx::CacheChanged);
+                    self.set_msg(true, format!("Cache setting for '{}' updated.", remote));
+                }
+            }
+            RowAction::Edit => self.open_edit_form(idx),
             RowAction::Open => {
                 let acc = self.cfg.accounts[idx].clone();
                 let target = format!("{}:\\", acc.drive_letter);
@@ -4477,7 +4870,8 @@ impl eframe::App for App {
                                     ui.add_space(12.0);
                                     let can_add = !busy
                                         && self.oauth.is_none()
-                                        && self.add_form.is_none();
+                                        && self.add_form.is_none()
+                                        && self.edit_form.is_none();
                                     if primary_button(ui, can_add, "+ Add account").clicked() {
                                         add_clicked = true;
                                     }
@@ -4632,6 +5026,15 @@ impl eframe::App for App {
                                         {
                                             row_action = Some((i, RowAction::Reconnect));
                                         }
+                                        if secondary_button(ui, !busy, "Edit")
+                                            .on_hover_text(
+                                                "Change drive letter and volume name",
+                                            )
+                                            .clicked()
+                                            && row_action.is_none()
+                                        {
+                                            row_action = Some((i, RowAction::Edit));
+                                        }
                                         if danger_button(ui, !busy, "Remove")
                                             .on_hover_text(
                                                 "Remove this account (the rclone remote is kept)",
@@ -4642,6 +5045,16 @@ impl eframe::App for App {
                                             row_action = Some((i, RowAction::Remove));
                                         }
                                     });
+                                    let mut cache_on = acc.vfs_cache;
+                                    ui.add_space(2.0);
+                                    if ui
+                                        .add_enabled(!busy, egui::Checkbox::new(&mut cache_on, "Cache files on disk"))
+                                        .on_hover_text("Buffers reads and writes locally so reopens and seeks are fast. Needs free disk space. Takes effect on the next mount.")
+                                        .changed()
+                                        && row_action.is_none()
+                                    {
+                                        row_action = Some((i, RowAction::Cache(cache_on)));
+                                    }
                                 });
                             ui.add_space(8.0);
                         }
@@ -4661,6 +5074,7 @@ impl eframe::App for App {
         }
 
         self.show_add_window(ctx);
+        self.show_edit_window(ctx);
         self.show_oauth_window(ctx);
     }
 }
@@ -4869,6 +5283,7 @@ mod tests {
             assert_eq!(acc.backend, "drive");
             assert_eq!(acc.provider_label, "Google Drive");
             assert_eq!(acc.auth, "oauth");
+            assert!(!acc.vfs_cache);
         }
         assert_eq!(cfg.accounts[0].task_name, "Rclone Google Drive Mount");
         assert_eq!(cfg.accounts[1].task_name(), "Rclone Mount GoogleDrivetwo");
@@ -4883,6 +5298,7 @@ mod tests {
         assert_eq!(back.accounts[0].backend, "drive");
         assert_eq!(back.accounts[0].provider_label, "Google Drive");
         assert_eq!(back.accounts[0].auth, "oauth");
+        assert!(!back.accounts[0].vfs_cache);
     }
 
     #[test]
@@ -4936,6 +5352,82 @@ mod tests {
     }
 
     #[test]
+    fn task_xml_cache_on_uses_vfs_cache_full() {
+        let mut acc = Account::new_drive(
+            "gdrive".to_string(),
+            "G".to_string(),
+            "Google Drive".to_string(),
+            true,
+            "Rclone Google Drive Mount".to_string(),
+        );
+        let exe = "C:\\Tools\\MountStorage.exe";
+        let rclone = "C:\\Tools\\bin\\rclone.exe";
+        let off_xml = task_xml(&acc, rclone, exe);
+        assert!(off_xml.contains("--vfs-cache-mode off --links"));
+        acc.vfs_cache = true;
+        let xml = task_xml(&acc, rclone, exe);
+        assert!(xml.contains("--vfs-cache-mode full --links"));
+        assert!(!xml.contains("--vfs-cache-mode off"));
+        assert_eq!(task_xml_cache_mode(&xml).as_deref(), Some("full"));
+        assert!(task_xml_is_helper(&xml, exe, rclone));
+    }
+
+    #[test]
+    fn task_xml_cache_mode_round_trips_and_rejects_garbage() {
+        assert_eq!(
+            task_xml_cache_mode("--vfs-cache-mode off --links").as_deref(),
+            Some("off")
+        );
+        assert_eq!(
+            task_xml_cache_mode("--vfs-cache-mode full --links").as_deref(),
+            Some("full")
+        );
+        assert_eq!(
+            task_xml_cache_mode("<Arguments>--vfs-cache-mode FULL --links</Arguments>").as_deref(),
+            Some("full")
+        );
+        assert_eq!(task_xml_cache_mode("--vfs-cache-mode"), None);
+        assert_eq!(task_xml_cache_mode("--vfs-cache-mode \"off\""), None);
+        assert_eq!(task_xml_cache_mode("--vfs-cache-mode <off>"), None);
+        assert_eq!(task_xml_cache_mode("mount gdrive: G: --links"), None);
+        assert_eq!(task_xml_cache_mode(""), None);
+    }
+
+    #[test]
+    fn task_xml_cache_mode_mismatch_is_not_current() {
+        let cache_acc = {
+            let mut acc = Account::new_drive(
+                "gdrive".to_string(),
+                "G".to_string(),
+                "Google Drive".to_string(),
+                true,
+                "Rclone Google Drive Mount".to_string(),
+            );
+            acc.vfs_cache = true;
+            acc
+        };
+        let off_acc = Account::new_drive(
+            "gdrive".to_string(),
+            "G".to_string(),
+            "Google Drive".to_string(),
+            true,
+            "Rclone Google Drive Mount".to_string(),
+        );
+        let exe = "C:\\Tools\\MountStorage.exe";
+        let rclone = "C:\\Tools\\bin\\rclone.exe";
+        let full_xml = task_xml(&cache_acc, rclone, exe);
+        let off_xml = task_xml(&off_acc, rclone, exe);
+        assert!(task_xml_matches(&full_xml, &cache_acc, exe, rclone));
+        assert!(task_xml_matches(&off_xml, &off_acc, exe, rclone));
+        // A task generated with cache on must be rewritten when the account has cache off,
+        // and vice versa, even though the helper format itself is still valid.
+        assert!(task_xml_is_helper(&full_xml, exe, rclone));
+        assert!(task_xml_is_helper(&off_xml, exe, rclone));
+        assert!(!task_xml_matches(&full_xml, &off_acc, exe, rclone));
+        assert!(!task_xml_matches(&off_xml, &cache_acc, exe, rclone));
+    }
+
+    #[test]
     fn task_xml_helper_check_accepts_v4_and_rejects_legacy_or_wrong_paths() {
         let acc = Account::new_drive(
             "gdrive".to_string(),
@@ -4977,6 +5469,195 @@ mod tests {
             rclone
         );
         assert!(!task_xml_is_helper(&direct, exe, rclone));
+    }
+
+    #[test]
+    fn task_xml_letter_and_volume_round_trip_matches() {
+        let acc = Account::new_drive(
+            "gdrive".to_string(),
+            "G".to_string(),
+            "Google Drive".to_string(),
+            true,
+            "Rclone Google Drive Mount".to_string(),
+        );
+        let exe = "C:\\Tools\\MountStorage.exe";
+        let rclone = "C:\\Tools\\bin\\rclone.exe";
+        let xml = task_xml(&acc, rclone, exe);
+        assert!(task_xml_matches(&xml, &acc, exe, rclone));
+        assert_eq!(task_xml_drive_letter(&xml, "gdrive").as_deref(), Some("G"));
+        assert_eq!(task_xml_drive_letter(&xml, "GDRIVE").as_deref(), Some("G"));
+        assert_eq!(task_xml_volume(&xml).as_deref(), Some("Google Drive"));
+        assert!(!acc.vfs_cache);
+        let mut cached = acc.clone();
+        cached.vfs_cache = true;
+        let cached_xml = task_xml(&cached, rclone, exe);
+        assert!(task_xml_matches(&cached_xml, &cached, exe, rclone));
+        assert!(!task_xml_matches(&xml, &cached, exe, rclone));
+        assert!(!task_xml_matches(&cached_xml, &acc, exe, rclone));
+    }
+
+    #[test]
+    fn task_xml_drive_letter_mismatch_is_not_current() {
+        let acc = Account::new_drive(
+            "gdrive".to_string(),
+            "G".to_string(),
+            "Google Drive".to_string(),
+            true,
+            "Rclone Google Drive Mount".to_string(),
+        );
+        let mut moved = acc.clone();
+        moved.drive_letter = "H".to_string();
+        let exe = "C:\\Tools\\MountStorage.exe";
+        let rclone = "C:\\Tools\\bin\\rclone.exe";
+        let old_xml = task_xml(&acc, rclone, exe);
+        assert!(task_xml_matches(&old_xml, &acc, exe, rclone));
+        assert!(!task_xml_matches(&old_xml, &moved, exe, rclone));
+        let new_xml = task_xml(&moved, rclone, exe);
+        assert!(task_xml_matches(&new_xml, &moved, exe, rclone));
+        assert!(!task_xml_matches(&new_xml, &acc, exe, rclone));
+        // The stored letter is compared trimmed and case-insensitively.
+        let mut lower = acc.clone();
+        lower.drive_letter = " g ".to_string();
+        assert!(task_xml_matches(&old_xml, &lower, exe, rclone));
+    }
+
+    #[test]
+    fn task_xml_volume_mismatch_is_not_current() {
+        let acc = Account::new_drive(
+            "gdrive".to_string(),
+            "G".to_string(),
+            "Google Drive".to_string(),
+            true,
+            "Rclone Google Drive Mount".to_string(),
+        );
+        let mut renamed = acc.clone();
+        renamed.volume_name = "Archive".to_string();
+        let exe = "C:\\Tools\\MountStorage.exe";
+        let rclone = "C:\\Tools\\bin\\rclone.exe";
+        let old_xml = task_xml(&acc, rclone, exe);
+        assert!(task_xml_matches(&old_xml, &acc, exe, rclone));
+        assert!(!task_xml_matches(&old_xml, &renamed, exe, rclone));
+    }
+
+    #[test]
+    fn task_xml_volume_default_and_entity_volume_round_trip() {
+        let mut acc = Account::new_drive(
+            "gdrive".to_string(),
+            "G".to_string(),
+            String::new(),
+            true,
+            String::new(),
+        );
+        let exe = "C:\\Tools\\MountStorage.exe";
+        let rclone = "C:\\Tools\\bin\\rclone.exe";
+        let xml = task_xml(&acc, rclone, exe);
+        assert!(xml.contains("--volname &quot;Google Drive&quot;"));
+        assert_eq!(task_xml_volume(&xml).as_deref(), Some("Google Drive"));
+        assert!(task_xml_matches(&xml, &acc, exe, rclone));
+
+        acc.volume_name = "R&D \"Archive\"".to_string();
+        let xml = task_xml(&acc, rclone, exe);
+        assert_eq!(task_xml_volume(&xml).as_deref(), Some("R&D 'Archive'"));
+        assert!(task_xml_matches(&xml, &acc, exe, rclone));
+
+        assert_eq!(
+            xml_unescape(&xml_escape("R&D \"Archive\" <x> 'y'")),
+            "R&D \"Archive\" <x> 'y'"
+        );
+        assert_eq!(xml_unescape("&amp;lt;"), "&lt;");
+        assert_eq!(xml_unescape("a & b"), "a & b");
+        assert_eq!(task_xml_drive_letter(&xml, "other"), None);
+        assert_eq!(task_xml_volume("mount gdrive: G: --links"), None);
+    }
+
+    fn edit_cfg_two_accounts() -> Config {
+        let mut cfg = blank_cfg();
+        cfg.accounts.push(Account::new_drive(
+            "gdrive".to_string(),
+            "G".to_string(),
+            "Google Drive".to_string(),
+            true,
+            "Rclone Google Drive Mount".to_string(),
+        ));
+        cfg.accounts.push(Account::new_drive(
+            "other".to_string(),
+            "H".to_string(),
+            "Other".to_string(),
+            true,
+            String::new(),
+        ));
+        cfg
+    }
+
+    #[test]
+    fn validate_edit_rejects_bad_letters() {
+        let cfg = edit_cfg_two_accounts();
+        for bad in ["", "GG", "1", "  ", "G1"] {
+            let (msg, field) = validate_edit_with_mask(&cfg, 0, bad, "Google Drive", 0)
+                .expect_err("bad letter must be rejected");
+            assert!(msg.contains("single letter A-Z"), "msg: {}", msg);
+            assert_eq!(field.as_deref(), Some("letter"));
+        }
+        let (letter, volume) = validate_edit_with_mask(&cfg, 0, " g ", "Google Drive", 0)
+            .expect("lowercase g is accepted");
+        assert_eq!(letter, "G");
+        assert_eq!(volume, "Google Drive");
+        let (letter, _) = validate_edit(&cfg, 0, " g ", "Google Drive").expect("trimmed g accepted");
+        assert_eq!(letter, "G");
+        let (msg, field) = validate_edit_with_mask(&cfg, 9, "G", "", 0)
+            .expect_err("out of range index must be rejected");
+        assert_eq!(msg, "Account no longer exists.");
+        assert!(field.is_none());
+    }
+
+    #[test]
+    fn validate_edit_exempts_own_letter_and_rejects_other_mask_bits() {
+        let cfg = edit_cfg_two_accounts();
+        let mask_g = 1u32 << (b'G' - b'A');
+        // Own letter stays allowed even when its bit is set in the mask.
+        assert!(validate_edit_with_mask(&cfg, 0, "G", "Google Drive", mask_g).is_ok());
+        assert!(validate_edit_with_mask(&cfg, 0, "g", "Google Drive", mask_g).is_ok());
+        // A different letter whose bit is set must be rejected.
+        let mask_gk = mask_g | (1u32 << (b'K' - b'A'));
+        let (msg, field) = validate_edit_with_mask(&cfg, 0, "K", "Google Drive", mask_gk)
+            .expect_err("masked letter must be rejected");
+        assert!(msg.contains("already in use by Windows"), "msg: {}", msg);
+        assert_eq!(field.as_deref(), Some("letter"));
+        // A free letter (bit clear, not used by another account) is accepted.
+        let (letter, _) = validate_edit_with_mask(&cfg, 0, "k", "Google Drive", mask_g)
+            .expect("free letter accepted");
+        assert_eq!(letter, "K");
+    }
+
+    #[test]
+    fn validate_edit_rejects_duplicate_letter_of_other_account() {
+        let cfg = edit_cfg_two_accounts();
+        let (msg, field) = validate_edit_with_mask(&cfg, 0, "h", "", 0)
+            .expect_err("letter used by another account must be rejected");
+        assert_eq!(msg, "Drive letter H: is already used by another account.");
+        assert_eq!(field.as_deref(), Some("letter"));
+        // Own letter is allowed (duplicate check skips the edited account).
+        assert!(validate_edit_with_mask(&cfg, 0, "G", "", 0).is_ok());
+        // Editing the account that owns H to H is allowed too.
+        assert!(validate_edit_with_mask(&cfg, 1, "H", "", 0).is_ok());
+    }
+
+    #[test]
+    fn validate_edit_defaults_empty_volume_to_provider_label() {
+        let mut cfg = edit_cfg_two_accounts();
+        cfg.accounts[0].volume_name = "Old".to_string();
+        cfg.accounts[0].provider_label = "Google Drive".to_string();
+        let (letter, volume) = validate_edit_with_mask(&cfg, 0, "G", "   ", 0)
+            .expect("empty volume defaults to provider label");
+        assert_eq!(letter, "G");
+        assert_eq!(volume, "Google Drive");
+        let (_, volume) = validate_edit_with_mask(&cfg, 0, "G", " My Drive ", 0)
+            .expect("typed volume is trimmed");
+        assert_eq!(volume, "My Drive");
+        cfg.accounts[0].provider_label = "   ".to_string();
+        let (_, volume) = validate_edit_with_mask(&cfg, 0, "G", "", 0)
+            .expect("blank provider label falls back");
+        assert_eq!(volume, "Google Drive");
     }
 
     #[test]

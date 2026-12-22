@@ -159,7 +159,9 @@ Card actions:
 - **Turn off** — stops that remote's rclone mount and marks the account disabled (task disabled).
 - **Open** — opens the mounted drive letter in File Explorer.
 - **Reconnect** (OAuth accounts only) — runs rclone's OAuth reconnect flow for that remote.
+- **Edit** — change the account's drive letter and volume name. When the account is stopped, the scheduled task is rewritten right away; when it is mounted, the change is saved and applies after the next **Turn off** / **Turn on**.
 - **Remove** — stops the mount, deletes the account's scheduled task and removes the account from `mountstorage.json`; the rclone remote itself is kept.
+- **Cache files on disk** (checkbox, off by default) — turns rclone's VFS cache on for this account and stores the choice in `mountstorage.json`. When the account is stopped, the scheduled task is rewritten right away; when it is mounted, the change is saved and applies after the next **Turn off** / **Turn on**.
 
 While a background job (startup sync, refresh, turn on/off, remove, OAuth follow-up) is running, actions are disabled and a busy indicator appears in the header.
 
@@ -192,7 +194,13 @@ Each account maps to one rclone remote and one drive letter. For every account, 
 MountStorage.exe --mount-helper "<rclone>" mount <remote>: <letter>: --vfs-cache-mode off --links --volname "<volume>" --no-console
 ```
 
-- The task XML carries the marker **`[mountstorage-helper-v4]`** in its description. Tasks without the current helper format (including old `gdrive_manager` v2 helper tasks) are recreated automatically on `--sync` or app startup.
+- `--vfs-cache-mode` is `off` by default (no local cache). When **Cache files on disk** is enabled for the account, the task uses `full` instead:
+
+```text
+MountStorage.exe --mount-helper "<rclone>" mount <remote>: <letter>: --vfs-cache-mode full --links --volname "<volume>" --no-console
+```
+
+- The task XML carries the marker **`[mountstorage-helper-v4]`** in its description. Tasks without the current helper format (including old `gdrive_manager` v2 helper tasks) are recreated automatically on `--sync` or app startup. A task whose cache mode, drive letter or volume name does not match the account is also rewritten — on `--sync`, or right away when the checkbox or the **Edit** values change while the account is stopped.
 - The helper starts rclone with no console window, waits for it and exits with rclone's exit code. Because the helper **stays running while the drive is mounted**, it locks `MountStorage.exe` on disk — stop the mounts before replacing the executable.
 - **Turn on / `--on`** enables the task and starts the mount now; **Turn off / `--off`** stops the mount and disables the task.
 
@@ -213,7 +221,7 @@ MountStorage.exe --sync            # resolve rclone, create/migrate logon tasks,
 
 | File | What it holds |
 | --- | --- |
-| `mountstorage.json` | Account config next to the exe (version 2): `rclone_path` plus each account's backend, provider label, auth kind, remote, drive letter, volume name, enabled flag and task name |
+| `mountstorage.json` | Account config next to the exe (version 2): `rclone_path` plus each account's backend, provider label, auth kind, remote, drive letter, volume name, enabled flag, task name and VFS cache flag (`vfs_cache`, off by default) |
 | `mountstorage_oauth_presets.json` | Saved OAuth client ID / secret presets, **stored in plain text** |
 | `oauth_<remote>.log` | Per-remote OAuth sign-in logs written while a browser sign-in runs |
 | `manager.log` | Append-only app and CLI log |
@@ -240,7 +248,7 @@ rustup run 1.95.0-x86_64-pc-windows-msvc cargo build --release
 Copy-Item -Force .\target\release\mountstorage.exe .\MountStorage.exe
 ```
 
-- The test suite has **44 tests**.
+- The test suite has **56 tests**.
 - If `bin\rclone.exe` is missing, the app falls back to `rclone.exe` next to the exe, a saved `rclone_path`, `rclone` on `PATH`, WinGet Links, `Program Files\rclone` and scoop shims. Some backends only exist in rclone-extra, so the bundled binary is recommended.
 - **Replacing a running copy:** if MountStorage is already managing mounts, its helper locks `MountStorage.exe`. First run `.\MountStorage.exe --off <remote>` for each mounted remote, copy the new exe over `MountStorage.exe`, then restore with `.\MountStorage.exe --on <remote>` and run `.\MountStorage.exe --sync`.
 - **Fresh config note:** when building and running from source with no `mountstorage.json` and no legacy config present, the app seeds a sample `gdrive` account on drive `G:` so the window is not empty. Remove it with the card's *Remove* button (or edit `mountstorage.json`) before adding your own accounts.
